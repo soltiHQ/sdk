@@ -18,6 +18,13 @@ pub const MANAGED_BY_LABEL: &str = "solti.io/managed-by";
 /// The Poll deadline is `POLL_WAIT_MS + 15_000`.
 pub const POLL_WAIT_MS: u64 = 25_000;
 
+/// Timeout of one attempt of the embedded control tasks in milliseconds.
+pub(crate) const ATTEMPT_TIMEOUT_MS: u64 = 120_000;
+
+/// Longest wait of one attempt before its call, in milliseconds: half the
+/// attempt timeout, so the call still fits after it.
+pub(crate) const MAX_ATTEMPT_WAIT_MS: u64 = ATTEMPT_TIMEOUT_MS / 2;
+
 const MANAGED_BY_PREFIX: &str = "podium.";
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
@@ -108,6 +115,9 @@ impl ControlConfig {
 /// | Log flush interval       | 1 s           |
 /// | Log flush size           | 256 KiB       |
 /// | Log buffer size          | 8 MiB         |
+///
+/// The report and log flush intervals are at most 60 s: each attempt of the
+/// embedded tasks waits its interval within a 120 s attempt timeout.
 #[derive(Debug, Clone)]
 pub struct ControlConfigBuilder {
     agent_id: AgentId,
@@ -168,7 +178,7 @@ impl ControlConfigBuilder {
         self
     }
 
-    /// Sets the interval between delta reports in milliseconds.
+    /// Sets the interval between delta reports in milliseconds, at most 60 s.
     pub fn report_interval_ms(mut self, ms: u64) -> Self {
         self.report_interval_ms = ms;
         self
@@ -180,19 +190,21 @@ impl ControlConfigBuilder {
         self
     }
 
-    /// Sets the interval between log uploads in milliseconds.
+    /// Sets the interval between log uploads in milliseconds, at most 60 s.
     pub fn log_flush_interval_ms(mut self, ms: u64) -> Self {
         self.log_flush_interval_ms = ms;
         self
     }
 
-    /// Sets the buffered log size that triggers an upload, in bytes.
+    /// Sets the buffered log size that triggers an upload, in encoded record bytes.
+    ///
+    /// It also bounds one upload batch; a request is cut at 1 MiB regardless.
     pub fn log_flush_bytes(mut self, bytes: usize) -> Self {
         self.log_flush_bytes = bytes;
         self
     }
 
-    /// Sets the maximum buffered log size in bytes.
+    /// Sets the maximum buffered log size in encoded record bytes.
     pub fn log_buffer_bytes(mut self, bytes: usize) -> Self {
         self.log_buffer_bytes = bytes;
         self
@@ -205,8 +217,9 @@ impl ControlConfigBuilder {
     /// Returns [`ControlError::InvalidConfig`] when `name` or `endpoint` is blank,
     /// the endpoint scheme is not `http` or `https`, or a token would travel over
     /// plaintext without the explicit opt-in.
-    /// Returns it when an interval or size is zero, or when the log flush size
-    /// exceeds the log buffer size.
+    /// Returns it when an interval or size is zero, when the report or log
+    /// flush interval exceeds 60 s, or when the log flush size exceeds the log
+    /// buffer size.
     /// Returns it when custom TLS is set for a plaintext endpoint or carries a
     /// client identity.
     pub fn build(self) -> Result<ControlConfig, ControlError> {
@@ -249,6 +262,18 @@ impl ControlConfigBuilder {
         ] {
             if ms == 0 {
                 return Err(invalid(format!("{field} must be greater than zero")));
+            }
+        }
+        for (field, ms) in [
+            ("report_interval_ms", self.report_interval_ms),
+            ("log_flush_interval_ms", self.log_flush_interval_ms),
+        ] {
+            if ms > MAX_ATTEMPT_WAIT_MS {
+                return Err(invalid(format!(
+                    "{field} must not exceed {MAX_ATTEMPT_WAIT_MS}: each attempt waits its \
+                     interval within the {} s attempt timeout",
+                    ATTEMPT_TIMEOUT_MS / 1_000
+                )));
             }
         }
         if self.log_flush_bytes == 0 {
@@ -356,6 +381,26 @@ mod tests {
         assert_eq!(config.log_flush_bytes, 262_144);
         assert_eq!(config.log_buffer_bytes, 8_388_608);
         assert_eq!(config.connect_timeout_ms, 5_000);
+    }
+
+    #[test]
+    fn intervals_must_fit_the_attempt_timeout() {
+        assert!(
+            builder("http://127.0.0.1:9000")
+                .report_interval_ms(60_000)
+                .log_flush_interval_ms(60_000)
+                .build()
+                .is_ok()
+        );
+        for config in [
+            builder("http://127.0.0.1:9000").report_interval_ms(60_001),
+            builder("http://127.0.0.1:9000").log_flush_interval_ms(60_001),
+        ] {
+            let Err(ControlError::InvalidConfig(message)) = config.build() else {
+                panic!("an interval over 60 s must be refused");
+            };
+            assert!(message.contains("120 s attempt timeout"), "{message}");
+        }
     }
 
     #[test]

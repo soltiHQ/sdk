@@ -37,11 +37,28 @@ struct ReportState {
 }
 
 /// What one [`ReportBuffer::build`] took out of the buffer.
+///
+/// Unless [`ReportBuffer::sent`] consumes it, dropping it puts everything back
+/// and makes the next report full, so an abandoned attempt loses nothing.
 pub(crate) struct Pending {
+    buffer: Arc<ReportBuffer>,
+    taken: Option<Taken>,
+}
+
+/// The changes, runs and failures one report carries.
+struct Taken {
     changed: BTreeMap<TaskId, Change>,
     runs: Vec<RunEntry>,
     failures: Option<BTreeMap<String, String>>,
     full_at: Option<Instant>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(taken) = self.taken.take() {
+            self.buffer.restore(taken);
+        }
+    }
 }
 
 /// Buffer of task changes waiting to be reported.
@@ -124,14 +141,14 @@ impl ReportBuffer {
     }
 
     pub(crate) fn build(
-        &self,
+        self: &Arc<Self>,
         api: &SupervisorApi,
         applied: &Applied,
         failures: &BTreeMap<String, String>,
         now: Instant,
         full_every: Duration,
     ) -> Option<(ReportRequest, Pending)> {
-        let (pending, revision) = {
+        let (taken, revision) = {
             let mut state = self.lock();
             let full = state.need_full
                 || state
@@ -143,21 +160,21 @@ impl ReportBuffer {
                 state.reported_failures.clear();
             }
             state.need_full = false;
-            let pending = Pending {
+            let taken = Taken {
                 changed: std::mem::take(&mut state.changed),
                 runs: state.runs.drain(..).collect(),
                 failures: report_failures.then(|| failures.clone()),
                 full_at: full.then_some(now),
             };
-            (pending, std::mem::take(&mut state.need_report))
+            (taken, std::mem::take(&mut state.need_report))
         };
 
         let store = applied.store_id.as_str();
         let mut tasks = Vec::new();
         let mut orphans = Vec::new();
-        if pending.full_at.is_some() {
+        if taken.full_at.is_some() {
             let Some(snapshot) = snapshot(api) else {
-                self.restore(pending);
+                self.restore(taken);
                 return None;
             };
             for task in &snapshot {
@@ -168,7 +185,7 @@ impl ReportBuffer {
                 }
             }
         } else {
-            for change in pending.changed.values() {
+            for change in taken.changed.values() {
                 match change {
                     Change::Upsert(task) if store_of(task.labels()) == Some(store) => {
                         tasks.extend(task_report(task));
@@ -187,7 +204,7 @@ impl ReportBuffer {
                 }
             }
         }
-        if let Some(failures) = &pending.failures {
+        if let Some(failures) = &taken.failures {
             for (name, message) in failures {
                 tasks.retain(|task| task.name != *name);
                 tasks.push(TaskReport {
@@ -197,7 +214,7 @@ impl ReportBuffer {
                 });
             }
         }
-        let runs: Vec<RunReport> = pending
+        let runs: Vec<RunReport> = taken
             .runs
             .iter()
             .filter_map(|(task, uid, run)| match run_to_proto(run.clone()) {
@@ -213,7 +230,7 @@ impl ReportBuffer {
             })
             .collect();
 
-        let full = pending.full_at.is_some();
+        let full = taken.full_at.is_some();
         if !full && !revision && tasks.is_empty() && runs.is_empty() {
             return None;
         }
@@ -226,30 +243,38 @@ impl ReportBuffer {
             runs,
             orphans,
         };
+        let pending = Pending {
+            buffer: Arc::clone(self),
+            taken: Some(taken),
+        };
         Some((request, pending))
     }
 
-    pub(crate) fn sent(&self, pending: Pending) {
+    pub(crate) fn sent(&self, mut pending: Pending) {
+        let Some(taken) = pending.taken.take() else {
+            return;
+        };
         let mut state = self.lock();
-        if let Some(at) = pending.full_at {
+        if let Some(at) = taken.full_at {
             state.last_full = Some(at);
         }
-        if let Some(failures) = pending.failures {
+        if let Some(failures) = taken.failures {
             state.reported_failures = failures;
         }
     }
 
+    /// Puts back what `pending` took; the next report is full.
     pub(crate) fn failed(&self, pending: Pending) {
-        self.restore(pending);
+        drop(pending);
     }
 
-    fn restore(&self, pending: Pending) {
+    fn restore(&self, taken: Taken) {
         let mut state = self.lock();
-        for (name, change) in pending.changed {
+        for (name, change) in taken.changed {
             state.changed.entry(name).or_insert(change);
         }
         let newer = std::mem::take(&mut state.runs);
-        state.runs = pending.runs.into_iter().chain(newer).collect();
+        state.runs = taken.runs.into_iter().chain(newer).collect();
         while state.runs.len() > self.max_runs {
             state.runs.pop_front();
         }
@@ -372,7 +397,7 @@ mod tests {
     }
 
     fn build(
-        buffer: &ReportBuffer,
+        buffer: &Arc<ReportBuffer>,
         api: &SupervisorApi,
         now: Instant,
     ) -> Option<(ReportRequest, Pending)> {
@@ -530,6 +555,31 @@ mod tests {
         let (request, _) = build(&buffer, &api, now).unwrap();
         assert!(request.full);
         assert!(request.tasks.iter().any(|t| t.name == "a"));
+    }
+
+    #[tokio::test]
+    async fn dropped_pending_puts_changes_back() {
+        let api = supervisor().await;
+        let now = Instant::now();
+        let buffer = primed(&api, now);
+        let task = seed(&api, Some("s1"), "a", 60_000).await;
+        buffer.on_event(&created(&task));
+        let (request, pending) = build(&buffer, &api, now).unwrap();
+        assert!(!request.full);
+        assert!(buffer.state.lock().unwrap().changed.is_empty());
+
+        drop(pending);
+        {
+            let state = buffer.state.lock().unwrap();
+            assert!(matches!(
+                state.changed.get(&id("a")),
+                Some(Change::Upsert(_))
+            ));
+            assert!(state.need_full);
+        }
+        let (request, _) = build(&buffer, &api, now).unwrap();
+        assert!(request.full);
+        assert!(request.tasks.iter().any(|task| task.name == "a"));
     }
 
     #[tokio::test]

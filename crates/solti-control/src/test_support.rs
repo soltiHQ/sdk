@@ -45,6 +45,10 @@ impl Runner for ExampleRunner {
             .and_then(|body| body.get("echo"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
+        let repeat = body
+            .and_then(|body| body.get("repeat"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1);
         let publisher = context.output_publisher().clone();
         let name = task.name().clone();
         let generation = task.metadata().generation();
@@ -57,7 +61,9 @@ impl Runner for ExampleRunner {
                     && let Some(sink) =
                         solti_runner::request_output_sink(&publisher, &name, generation, 1)
                 {
-                    sink.stdout_line_bytes(line.as_bytes());
+                    for _ in 0..repeat {
+                        sink.stdout_line_bytes(line.as_bytes());
+                    }
                 }
                 if wait {
                     ctx.cancelled().await;

@@ -308,13 +308,18 @@ pub(super) async fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<
 
 /// A desired task that prints `line` once and succeeds.
 pub(super) fn echo(store: &str, name: &str, line: &str) -> DesiredTask {
+    chatty(store, name, line, 1)
+}
+
+/// A desired task that prints `line` `repeat` times and succeeds.
+pub(super) fn chatty(store: &str, name: &str, line: &str, repeat: u64) -> DesiredTask {
     DesiredTask {
         manifest: Some(manifest_with_body(
             Some(store),
             name,
             60_000,
             EXAMPLE_KIND,
-            serde_json::json!({ "wait": false, "echo": line }),
+            serde_json::json!({ "wait": false, "echo": line, "repeat": repeat }),
         )),
         cancel_epoch: 0,
     }

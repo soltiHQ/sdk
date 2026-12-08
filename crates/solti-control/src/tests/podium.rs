@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use prost::Message;
 use solti_model::{TaskPhase, Token};
 
-use super::{HOLD, Server, TOKEN, agent, echo, eventually};
+use super::{HOLD, Server, TOKEN, agent, chatty, echo, eventually};
 use crate::proto::agent::log_record::Kind;
 use crate::proto::agent::{DesiredState, DesiredTask, ReportRequest, WorkloadSchema};
 use crate::proto::task::TaskPhase as WirePhase;
@@ -403,6 +403,36 @@ async fn revision_without_task_changes_is_reported() {
     })
     .await;
     assert!(!report.full);
+
+    api.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn uploads_stay_under_one_mebibyte() {
+    let server = Server::start(HOLD, None).await;
+    let line = "x".repeat(15_000);
+    server
+        .podium
+        .set_desired("s1", 1, vec![chatty("s1", "chatty", &line, 100)], false);
+    let api = agent(&server, |config| {
+        config
+            .log_flush_bytes(1_100_000)
+            .log_flush_interval_ms(60_000)
+    })
+    .await;
+
+    let first = eventually("the first upload", || {
+        server.podium.inspect(|state| {
+            state
+                .uploads
+                .iter()
+                .find(|call| call.accepted)
+                .map(|call| call.message.encoded_len())
+        })
+    })
+    .await;
+    assert!(first <= 1 << 20, "upload of {first} bytes");
+    assert!(first > (1 << 20) - 16 * 1024, "upload of {first} bytes");
 
     api.shutdown().await.expect("shutdown");
 }

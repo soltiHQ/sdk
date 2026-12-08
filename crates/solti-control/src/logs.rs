@@ -8,21 +8,25 @@
 //! The two core sinks run on separate workers, so the first output of a new
 //! task can arrive before its `TaskChanged`; such an incarnation is decided
 //! once from the supervisor's task state.
+//!
+//! Capacity and batches count each record's encoded length, so empty lines and
+//! per-record fields count too. A dropped record is reported in a `Lagged`
+//! record by events and by the line bytes it carried. [`split_upload`] keeps an
+//! `UploadLogs` request within [`MAX_UPLOAD_BYTES`]; a record too large for a
+//! request alone is dropped on arrival.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use prost::Message;
 use solti_core::{TaskOutputEvent, TaskOutputSink, TaskState};
 use solti_model::{OutputEvent, TaskId, Uid};
 use tokio::sync::Notify;
 
 use crate::config::store_of;
 use crate::convert::output_to_record;
-use crate::proto::agent::{LogRecord, log_record::Kind};
+use crate::proto::agent::{LogRecord, UploadLogsRequest, log_record::Kind};
 use crate::proto::task::Lagged;
-
-/// Accounted size of a record that carries no output line.
-const META_SIZE: usize = 64;
 
 type Key = (String, String);
 
@@ -55,11 +59,58 @@ fn record_key(record: &LogRecord) -> Key {
     (record.task_name.clone(), record.task_uid.clone())
 }
 
+/// Most bytes one encoded `UploadLogs` request may take: Podium's cap.
+pub(crate) const MAX_UPLOAD_BYTES: usize = 1 << 20;
+
+/// Largest record the buffer keeps: one that fits a request alone, beside the
+/// agent id of at most 128 bytes and the framing of both fields.
+const MAX_RECORD_BYTES: usize = MAX_UPLOAD_BYTES - 1024;
+
 fn record_size(record: &LogRecord) -> usize {
+    record.encoded_len()
+}
+
+/// The events and line bytes a dropped record stands for.
+fn loss_of(record: &LogRecord) -> (u64, u64) {
     match &record.kind {
-        Some(Kind::Chunk(chunk)) => chunk.line.len(),
-        _ => META_SIZE,
+        Some(Kind::Lagged(lagged)) => (lagged.skipped, lagged.skipped_bytes),
+        Some(Kind::Chunk(chunk)) => (1, chunk.line.len() as u64),
+        _ => (1, 0),
     }
+}
+
+fn lagged_record(key: &Key, skipped: u64, skipped_bytes: u64) -> LogRecord {
+    LogRecord {
+        task_name: key.0.clone(),
+        task_uid: key.1.clone(),
+        kind: Some(Kind::Lagged(Lagged {
+            skipped,
+            skipped_bytes,
+        })),
+    }
+}
+
+/// Cuts `request` to the longest prefix of its records that keeps it within
+/// [`MAX_UPLOAD_BYTES`] encoded, and returns the records cut off.
+///
+/// The buffer keeps no record too large for a request alone, so a request
+/// built from its batch keeps at least one record.
+pub(crate) fn split_upload(request: &mut UploadLogsRequest) -> Vec<LogRecord> {
+    let mut bytes = UploadLogsRequest {
+        agent_id: request.agent_id.clone(),
+        records: Vec::new(),
+    }
+    .encoded_len();
+    let keep = request
+        .records
+        .iter()
+        .take_while(|record| {
+            let body = record.encoded_len();
+            bytes += 1 + prost::length_delimiter_len(body) + body;
+            bytes <= MAX_UPLOAD_BYTES
+        })
+        .count();
+    request.records.split_off(keep)
 }
 
 impl LogState {
@@ -68,14 +119,11 @@ impl LogState {
             return;
         };
         self.bytes -= entry.size;
-        self.lose(&entry.record, entry.size);
+        self.lose(&entry.record);
     }
 
-    fn lose(&mut self, record: &LogRecord, size: usize) {
-        let (events, bytes) = match &record.kind {
-            Some(Kind::Lagged(lagged)) => (lagged.skipped, lagged.skipped_bytes),
-            _ => (1, size as u64),
-        };
+    fn lose(&mut self, record: &LogRecord) {
+        let (events, bytes) = loss_of(record);
         let lost = self.lost.entry(record_key(record)).or_default();
         lost.0 = lost.0.saturating_add(events);
         lost.1 = lost.1.saturating_add(bytes);
@@ -132,22 +180,18 @@ impl LogBuffer {
         let mut used = 0usize;
         while let Some(front) = state.queue.front() {
             let key = record_key(&front.record);
-            let lagged = state.lost.get(&key).copied();
-            let needed = front.size + lagged.map_or(0, |_| META_SIZE);
+            let lagged = state
+                .lost
+                .get(&key)
+                .map(|&(skipped, bytes)| lagged_record(&key, skipped, bytes));
+            let needed = front.size + lagged.as_ref().map_or(0, record_size);
             if !out.is_empty() && used.saturating_add(needed) > max_bytes {
                 break;
             }
             used = used.saturating_add(needed);
-            if let Some((skipped, skipped_bytes)) = lagged {
+            if let Some(lagged) = lagged {
                 state.lost.remove(&key);
-                out.push(LogRecord {
-                    task_name: key.0,
-                    task_uid: key.1,
-                    kind: Some(Kind::Lagged(Lagged {
-                        skipped,
-                        skipped_bytes,
-                    })),
-                });
+                out.push(lagged);
             }
             if let Some(entry) = state.queue.pop_front() {
                 state.bytes -= entry.size;
@@ -162,20 +206,17 @@ impl LogBuffer {
             .cloned()
             .collect();
         for key in orphans {
-            if !out.is_empty() && used.saturating_add(META_SIZE) > max_bytes {
+            let Some(&(skipped, bytes)) = state.lost.get(&key) else {
+                continue;
+            };
+            let lagged = lagged_record(&key, skipped, bytes);
+            let needed = record_size(&lagged);
+            if !out.is_empty() && used.saturating_add(needed) > max_bytes {
                 break;
             }
-            used = used.saturating_add(META_SIZE);
-            if let Some((skipped, skipped_bytes)) = state.lost.remove(&key) {
-                out.push(LogRecord {
-                    task_name: key.0,
-                    task_uid: key.1,
-                    kind: Some(Kind::Lagged(Lagged {
-                        skipped,
-                        skipped_bytes,
-                    })),
-                });
-            }
+            used = used.saturating_add(needed);
+            state.lost.remove(&key);
+            out.push(lagged);
         }
         out
     }
@@ -250,8 +291,8 @@ impl LogBuffer {
         let size = record_size(&record);
         {
             let mut state = self.lock();
-            if size > self.capacity {
-                state.lose(&record, size);
+            if size > self.capacity.min(MAX_RECORD_BYTES) {
+                state.lose(&record);
             } else {
                 while state.bytes + size > self.capacity && !state.queue.is_empty() {
                     state.evict_front();
@@ -277,6 +318,9 @@ mod tests {
     use super::*;
     use crate::test_support::id;
 
+    /// Line bytes of the chunks these tests push.
+    const LINE: usize = 100;
+
     fn uid() -> Uid {
         Uid::new("u1").unwrap()
     }
@@ -293,15 +337,24 @@ mod tests {
         })
     }
 
+    /// Encoded size of a chunk record with `len` line bytes, a one-letter task,
+    /// a two-letter uid and a seq in `1..128`: every chunk these tests size.
+    fn chunk_size(len: usize) -> usize {
+        output_to_record(&id("a"), &uid(), chunk(1, len))
+            .unwrap()
+            .encoded_len()
+    }
+
     fn tracked(capacity: usize) -> Arc<LogBuffer> {
         let buffer = LogBuffer::new(capacity);
         buffer.track(&id("a"), &uid(), true);
         buffer
     }
 
+    /// Pushes chunks `1..=count` of [`LINE`] bytes for task `a`.
     fn feed(buffer: &LogBuffer, count: u64) {
-        for seq in 0..count {
-            buffer.push(&id("a"), &uid(), chunk(seq, 100));
+        for seq in 1..=count {
+            buffer.push(&id("a"), &uid(), chunk(seq, LINE));
         }
     }
 
@@ -317,85 +370,75 @@ mod tests {
 
     #[test]
     fn unmanaged_output_is_ignored() {
-        let buffer = LogBuffer::new(1_000);
-        buffer.push(&id("a"), &uid(), chunk(0, 100));
+        let buffer = LogBuffer::new(10 * chunk_size(LINE));
+        buffer.push(&id("a"), &uid(), chunk(1, LINE));
         buffer.track(&id("a"), &uid(), true);
         buffer.track(&id("a"), &uid(), false);
-        buffer.push(&id("a"), &uid(), chunk(1, 100));
+        buffer.push(&id("a"), &uid(), chunk(2, LINE));
         buffer.track(&id("a"), &Uid::new("u2").unwrap(), true);
-        buffer.push(&id("a"), &uid(), chunk(2, 100));
+        buffer.push(&id("a"), &uid(), chunk(3, LINE));
         assert!(buffer.take(usize::MAX).is_empty());
     }
 
     #[test]
     fn take_respects_max_bytes() {
-        let buffer = tracked(10_000);
+        let unit = chunk_size(LINE);
+        let buffer = tracked(100 * unit);
         feed(&buffer, 10);
-        assert_eq!(seqs(&buffer.take(250)), [0, 1]);
-        assert_eq!(seqs(&buffer.take(250)), [2, 3]);
+        assert_eq!(seqs(&buffer.take(unit * 5 / 2)), [1, 2]);
+        assert_eq!(seqs(&buffer.take(unit * 5 / 2)), [3, 4]);
     }
 
     #[test]
     fn take_returns_one_record_even_if_larger_than_max() {
-        let buffer = tracked(10_000);
+        let buffer = tracked(100 * chunk_size(LINE));
         feed(&buffer, 2);
-        assert_eq!(seqs(&buffer.take(10)), [0]);
+        assert_eq!(seqs(&buffer.take(10)), [1]);
     }
 
     #[test]
     fn overflow_drops_oldest_and_reports_lagged() {
-        let buffer = tracked(1_000);
+        let buffer = tracked(10 * chunk_size(LINE));
         feed(&buffer, 15);
         let records = buffer.take(usize::MAX);
         assert_eq!(records.len(), 11);
-        match &records[0].kind {
-            Some(Kind::Lagged(l)) => {
-                assert_eq!(l.skipped, 5);
-                assert_eq!(l.skipped_bytes, 500);
-            }
-            other => panic!("expected lagged first, got {other:?}"),
-        }
-        assert_eq!(records[0].task_name, "a");
-        assert_eq!(records[0].task_uid, "u1");
-        assert_eq!(seqs(&records[1..]), (5..15).collect::<Vec<_>>());
+        assert_eq!(tag(&records[0]), "a/u1!5:500");
+        assert_eq!(seqs(&records[1..]), (6..=15).collect::<Vec<_>>());
         feed(&buffer, 1);
-        assert_eq!(seqs(&buffer.take(usize::MAX)), [0]);
+        assert_eq!(seqs(&buffer.take(usize::MAX)), [1]);
     }
 
     #[test]
     fn put_back_keeps_order() {
-        let buffer = tracked(10_000);
+        let unit = chunk_size(LINE);
+        let buffer = tracked(100 * unit);
         feed(&buffer, 5);
-        let first = buffer.take(250);
+        let first = buffer.take(unit * 5 / 2);
         let again = first.clone();
         buffer.put_back(first);
-        assert_eq!(buffer.take(250), again);
-        assert_eq!(seqs(&buffer.take(usize::MAX)), [2, 3, 4]);
+        assert_eq!(buffer.take(unit * 5 / 2), again);
+        assert_eq!(seqs(&buffer.take(usize::MAX)), [3, 4, 5]);
     }
 
     #[test]
     fn put_back_over_capacity_evicts_oldest() {
-        let buffer = tracked(500);
+        let unit = chunk_size(LINE);
+        let buffer = tracked(5 * unit);
         feed(&buffer, 5);
-        let taken = buffer.take(300);
+        let taken = buffer.take(3 * unit);
         feed(&buffer, 3);
         buffer.put_back(taken);
         let records = buffer.take(usize::MAX);
-        match &records[0].kind {
-            Some(Kind::Lagged(l)) => {
-                assert_eq!(l.skipped, 3);
-                assert_eq!(l.skipped_bytes, 300);
-            }
-            other => panic!("expected lagged first, got {other:?}"),
-        }
-        assert_eq!(seqs(&records[1..]), [3, 4, 0, 1, 2]);
+        assert_eq!(tag(&records[0]), "a/u1!3:300");
+        assert_eq!(seqs(&records[1..]), [4, 5, 1, 2, 3]);
     }
 
     #[test]
     fn lagged_is_emitted_once_per_loss() {
-        let buffer = tracked(1_000);
+        let unit = chunk_size(LINE);
+        let buffer = tracked(10 * unit);
         feed(&buffer, 12);
-        let first = buffer.take(500);
+        let first = buffer.take(5 * unit);
         assert!(matches!(first[0].kind, Some(Kind::Lagged(_))));
         let rest = buffer.take(usize::MAX);
         assert!(rest.iter().all(|r| matches!(r.kind, Some(Kind::Chunk(_)))));
@@ -403,7 +446,7 @@ mod tests {
 
     fn push_to(buffer: &LogBuffer, task: &str, uid: &str, seq: u64) {
         buffer.track(&id(task), &Uid::new(uid).unwrap(), true);
-        buffer.push(&id(task), &Uid::new(uid).unwrap(), chunk(seq, 100));
+        buffer.push(&id(task), &Uid::new(uid).unwrap(), chunk(seq, LINE));
     }
 
     fn tag(record: &LogRecord) -> String {
@@ -423,20 +466,20 @@ mod tests {
 
     #[test]
     fn loss_is_isolated_per_task_and_uid() {
-        let buffer = LogBuffer::new(300);
-        push_to(&buffer, "a", "u1", 0);
+        let buffer = LogBuffer::new(3 * chunk_size(LINE));
         push_to(&buffer, "a", "u1", 1);
-        push_to(&buffer, "a", "u2", 0);
-        push_to(&buffer, "b", "u1", 0);
+        push_to(&buffer, "a", "u1", 2);
+        push_to(&buffer, "a", "u2", 1);
+        push_to(&buffer, "b", "u1", 1);
         assert_eq!(
             tags(&buffer.take(usize::MAX)),
-            ["a/u1!1:100", "a/u1#1", "a/u2#0", "b/u1#0"]
+            ["a/u1!1:100", "a/u1#2", "a/u2#1", "b/u1#1"]
         );
     }
 
     #[test]
     fn loss_accumulates_across_eviction_episodes() {
-        let buffer = tracked(300);
+        let buffer = tracked(3 * chunk_size(LINE));
         feed(&buffer, 5);
         feed(&buffer, 2);
         let records = buffer.take(usize::MAX);
@@ -446,7 +489,7 @@ mod tests {
 
     #[test]
     fn evicted_lagged_record_keeps_its_counts() {
-        let buffer = tracked(400);
+        let buffer = tracked(4 * chunk_size(LINE));
         feed(&buffer, 6);
         let batch = buffer.take(usize::MAX);
         assert_eq!(tag(&batch[0]), "a/u1!2:200");
@@ -458,11 +501,11 @@ mod tests {
 
     #[test]
     fn put_back_lagged_then_overflow_accumulates() {
-        let buffer = tracked(400);
+        let buffer = tracked(4 * chunk_size(LINE));
         feed(&buffer, 6);
         let batch = buffer.take(usize::MAX);
         buffer.put_back(batch);
-        buffer.push(&id("a"), &uid(), chunk(6, 100));
+        buffer.push(&id("a"), &uid(), chunk(7, LINE));
         let records = buffer.take(usize::MAX);
         assert_eq!(tag(&records[0]), "a/u1!3:300");
         assert_eq!(records.len(), 5);
@@ -470,99 +513,178 @@ mod tests {
 
     #[test]
     fn take_budget_counts_lagged_record_size() {
+        let unit = chunk_size(LINE);
+        let lagged =
+            lagged_record(&("b".to_owned(), "u1".to_owned()), 1, LINE as u64).encoded_len();
         let build = || {
-            let buffer = LogBuffer::new(300);
-            push_to(&buffer, "b", "u1", 0);
-            push_to(&buffer, "a", "u1", 0);
+            let buffer = LogBuffer::new(3 * unit);
             push_to(&buffer, "b", "u1", 1);
+            push_to(&buffer, "a", "u1", 1);
             push_to(&buffer, "b", "u1", 2);
+            push_to(&buffer, "b", "u1", 3);
             buffer
         };
+        let budget = 2 * unit + lagged;
         let buffer = build();
-        assert_eq!(tags(&buffer.take(263)), ["a/u1#0"]);
-        assert_eq!(tags(&buffer.take(263)), ["b/u1!1:100", "b/u1#1"]);
+        assert_eq!(tags(&buffer.take(budget - 1)), ["a/u1#1"]);
+        assert_eq!(tags(&buffer.take(budget - 1)), ["b/u1!1:100", "b/u1#2"]);
         let buffer = build();
-        assert_eq!(tags(&buffer.take(264)), ["a/u1#0", "b/u1!1:100", "b/u1#1"]);
+        assert_eq!(
+            tags(&buffer.take(budget)),
+            ["a/u1#1", "b/u1!1:100", "b/u1#2"]
+        );
     }
 
     #[test]
-    fn non_chunk_records_weigh_64_bytes() {
+    fn non_chunk_records_weigh_their_encoded_size() {
         let started = || OutputEvent::RunStarted {
             generation: 1,
             attempt: 1,
             started_at: SystemTime::UNIX_EPOCH + Duration::from_millis(1),
         };
-        let buffer = tracked(128);
+        let size = output_to_record(&id("a"), &uid(), started())
+            .unwrap()
+            .encoded_len();
+        let buffer = tracked(2 * size);
         for _ in 0..3 {
             buffer.push(&id("a"), &uid(), started());
         }
         let records = buffer.take(usize::MAX);
         assert_eq!(records.len(), 3);
-        assert_eq!(tag(&records[0]), "a/u1!1:64");
+        assert_eq!(tag(&records[0]), "a/u1!1:0");
+    }
+
+    #[test]
+    fn empty_lines_count_toward_capacity_and_budget() {
+        let unit = chunk_size(0);
+        let buffer = tracked(10 * unit);
+        for seq in 1..=15 {
+            buffer.push(&id("a"), &uid(), chunk(seq, 0));
+        }
+        let records = buffer.take(usize::MAX);
+        assert_eq!(tag(&records[0]), "a/u1!5:0");
+        assert_eq!(seqs(&records[1..]), (6..=15).collect::<Vec<_>>());
+
+        let buffer = tracked(100 * unit);
+        for seq in 1..=10 {
+            buffer.push(&id("a"), &uid(), chunk(seq, 0));
+        }
+        assert_eq!(seqs(&buffer.take(3 * unit)), [1, 2, 3]);
     }
 
     #[test]
     fn interleaved_tasks_keep_order_across_put_back() {
-        let buffer = LogBuffer::new(10_000);
-        for seq in 0..3 {
+        let unit = chunk_size(LINE);
+        let buffer = LogBuffer::new(100 * unit);
+        for seq in 1..=3 {
             push_to(&buffer, "a", "u1", seq);
             push_to(&buffer, "b", "u1", seq);
         }
-        let first = buffer.take(250);
-        assert_eq!(tags(&first), ["a/u1#0", "b/u1#0"]);
+        let first = buffer.take(unit * 5 / 2);
+        assert_eq!(tags(&first), ["a/u1#1", "b/u1#1"]);
         buffer.put_back(first);
-        assert_eq!(tags(&buffer.take(250)), ["a/u1#0", "b/u1#0"]);
+        assert_eq!(tags(&buffer.take(unit * 5 / 2)), ["a/u1#1", "b/u1#1"]);
         assert_eq!(
             tags(&buffer.take(usize::MAX)),
-            ["a/u1#1", "b/u1#1", "a/u1#2", "b/u1#2"]
+            ["a/u1#2", "b/u1#2", "a/u1#3", "b/u1#3"]
         );
     }
 
     #[test]
     fn loss_of_a_silent_task_is_still_reported() {
-        let buffer = LogBuffer::new(200);
-        push_to(&buffer, "a", "u1", 0);
+        let buffer = LogBuffer::new(2 * chunk_size(LINE));
         push_to(&buffer, "a", "u1", 1);
-        push_to(&buffer, "b", "u1", 0);
+        push_to(&buffer, "a", "u1", 2);
         push_to(&buffer, "b", "u1", 1);
+        push_to(&buffer, "b", "u1", 2);
         assert_eq!(
             tags(&buffer.take(usize::MAX)),
-            ["b/u1#0", "b/u1#1", "a/u1!2:200"]
+            ["b/u1#1", "b/u1#2", "a/u1!2:200"]
         );
         assert!(buffer.take(usize::MAX).is_empty());
     }
 
     #[test]
     fn oversized_record_is_reported_as_loss() {
-        let buffer = tracked(100);
-        buffer.push(&id("a"), &uid(), chunk(0, 150));
+        let buffer = tracked(chunk_size(LINE));
+        buffer.push(&id("a"), &uid(), chunk(1, LINE + 50));
         assert_eq!(tags(&buffer.take(usize::MAX)), ["a/u1!1:150"]);
     }
 
     #[test]
+    fn record_too_large_for_one_upload_is_reported_as_loss() {
+        let buffer = tracked(4 * MAX_UPLOAD_BYTES);
+        buffer.push(&id("a"), &uid(), chunk(1, MAX_UPLOAD_BYTES));
+        assert_eq!(
+            tags(&buffer.take(usize::MAX)),
+            [format!("a/u1!1:{MAX_UPLOAD_BYTES}")]
+        );
+    }
+
+    #[test]
     fn orphan_lagged_respects_budget() {
-        let buffer = LogBuffer::new(200);
-        push_to(&buffer, "a", "u1", 0);
+        let unit = chunk_size(LINE);
+        let buffer = LogBuffer::new(2 * unit);
         push_to(&buffer, "a", "u1", 1);
-        push_to(&buffer, "b", "u1", 0);
+        push_to(&buffer, "a", "u1", 2);
         push_to(&buffer, "b", "u1", 1);
-        assert_eq!(tags(&buffer.take(200)), ["b/u1#0", "b/u1#1"]);
-        assert_eq!(tags(&buffer.take(200)), ["a/u1!2:200"]);
+        push_to(&buffer, "b", "u1", 2);
+        assert_eq!(tags(&buffer.take(2 * unit)), ["b/u1#1", "b/u1#2"]);
+        assert_eq!(tags(&buffer.take(2 * unit)), ["a/u1!2:200"]);
+    }
+
+    #[test]
+    fn upload_batches_stay_under_one_mebibyte() {
+        let lines = 60_000;
+        let buffer = tracked(16 * MAX_UPLOAD_BYTES);
+        for seq in 1..=lines {
+            buffer.push(&id("a"), &uid(), chunk(seq, (seq % 3) as usize));
+        }
+        let agent_id = "a".repeat(solti_model::AGENT_ID_MAX_LEN);
+        let mut delivered = Vec::new();
+        let mut requests = 0;
+        loop {
+            let records = buffer.take(16 * MAX_UPLOAD_BYTES);
+            if records.is_empty() {
+                break;
+            }
+            let mut request = UploadLogsRequest {
+                agent_id: agent_id.clone(),
+                records,
+            };
+            let rest = split_upload(&mut request);
+            let bytes = request.encoded_len();
+            assert!(bytes <= MAX_UPLOAD_BYTES, "request of {bytes} bytes");
+            if let Some(next) = rest.first() {
+                let framed =
+                    1 + prost::length_delimiter_len(next.encoded_len()) + next.encoded_len();
+                assert!(
+                    bytes + framed > MAX_UPLOAD_BYTES,
+                    "cut too early at {bytes} bytes"
+                );
+            }
+            buffer.put_back(rest);
+            requests += 1;
+            delivered.extend(seqs(&request.records));
+        }
+        assert!(requests > 1, "{requests} request(s)");
+        assert_eq!(delivered, (1..=lines).collect::<Vec<_>>());
     }
 
     #[tokio::test]
     async fn wait_for_wakes_at_threshold() {
-        let buffer = tracked(10_000);
+        let unit = chunk_size(LINE);
+        let buffer = tracked(100 * unit);
         let waiter = tokio::spawn({
             let buffer = buffer.clone();
-            async move { buffer.wait_for(250).await }
+            async move { buffer.wait_for(unit * 5 / 2).await }
         });
-        for seq in 0..2 {
-            buffer.push(&id("a"), &uid(), chunk(seq, 100));
+        for seq in 1..=2 {
+            buffer.push(&id("a"), &uid(), chunk(seq, LINE));
             tokio::time::sleep(Duration::from_millis(30)).await;
             assert!(!waiter.is_finished());
         }
-        buffer.push(&id("a"), &uid(), chunk(2, 100));
+        buffer.push(&id("a"), &uid(), chunk(3, LINE));
         tokio::time::timeout(Duration::from_secs(5), waiter)
             .await
             .expect("waiter must wake")
@@ -571,9 +693,10 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_returns_immediately_when_already_filled() {
-        let buffer = tracked(10_000);
+        let unit = chunk_size(LINE);
+        let buffer = tracked(100 * unit);
         feed(&buffer, 3);
-        tokio::time::timeout(Duration::from_secs(5), buffer.wait_for(250))
+        tokio::time::timeout(Duration::from_secs(5), buffer.wait_for(unit * 5 / 2))
             .await
             .expect("already satisfied");
     }
@@ -591,15 +714,15 @@ mod tests {
         let ours = apply(Some("s1"), "a").await.unwrap();
         let plain = apply(None, "b").await.unwrap();
         let buffer = LogBuffer::new(10_000);
-        buffer.push(ours.name(), ours.uid(), chunk(0, 100));
+        buffer.push(ours.name(), ours.uid(), chunk(0, LINE));
         assert!(buffer.take(usize::MAX).is_empty(), "nothing to decide with");
 
         buffer.resolve_with(api.state());
-        buffer.push(ours.name(), ours.uid(), chunk(1, 100));
-        buffer.push(plain.name(), plain.uid(), chunk(1, 100));
-        buffer.push(ours.name(), &Uid::new("old").unwrap(), chunk(1, 100));
-        buffer.push(&id("gone"), &uid(), chunk(1, 100));
-        buffer.push(ours.name(), ours.uid(), chunk(2, 100));
+        buffer.push(ours.name(), ours.uid(), chunk(1, LINE));
+        buffer.push(plain.name(), plain.uid(), chunk(1, LINE));
+        buffer.push(ours.name(), &Uid::new("old").unwrap(), chunk(1, LINE));
+        buffer.push(&id("gone"), &uid(), chunk(1, LINE));
+        buffer.push(ours.name(), ours.uid(), chunk(2, LINE));
         assert_eq!(
             tags(&buffer.take(usize::MAX)),
             [format!("a/{}#1", ours.uid()), format!("a/{}#2", ours.uid())]

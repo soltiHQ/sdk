@@ -5,7 +5,7 @@
 //! ```text
 //! solti-control-poll    hold ─► Poll(applied pair, schemas) ─► Reconciler::apply ─► SupervisorApi
 //! solti-control-report  interval ─► ReportBuffer::build ─► Report
-//! solti-control-logs    interval or bytes ─► LogBuffer::take ─► UploadLogs
+//! solti-control-logs    interval or bytes ─► LogBuffer::take ─► split_upload ─► UploadLogs
 //!
 //! core state sink  ──► ReportBuffer, LogBuffer::track
 //! core output sink ──► LogBuffer
@@ -16,10 +16,15 @@
 //! `google.rpc.RetryInfo` delay on a refused call holds the next call of the
 //! same kind, at most one hour. An attempt that finds a hold waits at most one
 //! minute of it and ends, so a long hold never reaches the attempt timeout.
+//! Report and log flush intervals are at most one minute for the same reason.
 //!
 //! Report attempts send nothing before the first desired state is applied.
 //! A newly applied revision is always reported; a new store or a purge of
-//! orphans makes that report full.
+//! orphans makes that report full. A report that is never confirmed sent goes
+//! back to the buffer, even when its attempt is dropped.
+//!
+//! An UploadLogs request is at most 1 MiB encoded; the records cut off go
+//! first in the next one.
 //!
 //! The tasks hold a weak reference to the supervisor, which owns them.
 
@@ -40,9 +45,9 @@ use taskvisor::{TaskContext, TaskError, TaskFn, TaskRef};
 use tracing::{debug, info, warn};
 
 use crate::client::{Client, Hold};
-use crate::config::{ControlConfig, store_of};
+use crate::config::{ATTEMPT_TIMEOUT_MS, ControlConfig, MAX_ATTEMPT_WAIT_MS, store_of};
 use crate::error::ControlError;
-use crate::logs::LogBuffer;
+use crate::logs::{LogBuffer, split_upload};
 use crate::proto::agent::{
     AgentCapabilities as ProtoAgentCapabilities, PollRequest, RunnerCapability as ProtoRunner,
     UploadLogsRequest, WorkloadType as ProtoWorkloadType,
@@ -61,10 +66,8 @@ const LOGS_TASK: &str = "solti-control-logs";
 /// Revision of the embedded workloads of the three tasks.
 const TASK_REVISION: &str = concat!("solti-control@", env!("CARGO_PKG_VERSION"));
 
-const ATTEMPT_TIMEOUT_MS: u64 = 120_000;
-
 /// Longest part of a server hold that one attempt waits.
-const HOLD_STEP: Duration = Duration::from_secs(60);
+const HOLD_STEP: Duration = Duration::from_millis(MAX_ATTEMPT_WAIT_MS);
 
 /// Pull client of the Podium control plane.
 ///
@@ -389,10 +392,12 @@ impl Shared {
         if records.is_empty() {
             return Ok(());
         }
-        let request = UploadLogsRequest {
+        let mut request = UploadLogsRequest {
             agent_id: self.agent_id.clone(),
-            records: records.clone(),
+            records,
         };
+        self.logs.put_back(split_upload(&mut request));
+        let records = request.records.clone();
         match ctx
             .run_until_cancelled(self.client.upload_logs(request))
             .await
