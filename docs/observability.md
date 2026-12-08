@@ -22,7 +22,7 @@ Neither replaces task state, direct task outcomes, or an output store.
 ```text
 application + SDK tracing ──► solti-observe ──► text / JSON / journald
 
-runner / API / discovery callbacks ──┐
+runner callbacks ────────────────────┐
 Taskvisor best-effort events ────────┼──► solti-prometheus ──► shared Registry
 core phase snapshot + build/process ┘                               │
                                                                     ▼
@@ -115,8 +115,6 @@ No `solti-prometheus` integration is enabled by default.
 | Producer | Adapter and injection point | Direct feature | `solti` facade feature |
 |----------|-----------------------------|----------------|------------------------|
 | Runner setup and cleanup errors | `PrometheusRunnerMetrics` → `BuildContext::with_metrics` → router | `runner` | `prometheus-runner` |
-| API request lifecycle | `PrometheusApiMetrics` → `HttpApi::with_metrics` or `GrpcApi::with_metrics` | `api` | `prometheus-api` |
-| Discovery requests and holds | `PrometheusDiscoverMetrics` → `DiscoverConfigBuilder::with_metrics` | `discover` | `prometheus-discover` |
 | Taskvisor lifecycle events | `PrometheusTaskvisorSubscriber` → core builder `with_subscribers` | `taskvisor` | `prometheus-taskvisor` |
 | Controller events | Additional metrics on the same Taskvisor subscriber | `taskvisor-controller` | `prometheus-taskvisor-controller` |
 | Current stored task phases | Register `PrometheusCoreStateCollector::new(supervisor.state())` | `state` | `prometheus-state` |
@@ -196,22 +194,9 @@ async fn start_observed_core(
 These snippets require the corresponding direct `runner`, `taskvisor`, and `state` Prometheus features.
 The complete [operations example](../crates/solti/examples/operations_prometheus.rs) connects them to real subprocess work and owns shutdown.
 
-API and discovery adapters use the same registry but separate injection points:
-
-```text
-PrometheusApiMetrics::new(&registry)
-    └── Arc ──► HttpApi::with_metrics / GrpcApi::with_metrics
-
-PrometheusDiscoverMetrics::new(&registry)
-    └── Arc ──► DiscoverConfigBuilder::with_metrics
-```
-
 ## Interpret each metric at its source
 
 - `solti_runner_errors_total` counts reported setup and cleanup errors, not every task failure. Custom runner and error strings become label values; the application controls their cardinality.
-- API metrics describe transport requests. Paths supplied by the SDK use HTTP route templates or full gRPC method names, not individual task names.
-- API streams remain in flight until completion, failure, or drop. An early drop still decrements in-flight state, but does not record a completed request or duration.
-- Discovery duration covers the transport attempt, not startup jitter or a preceding retry hold. Failure labels come from `DiscoverFailReason`, not remote diagnostic text.
 - Taskvisor counters and histograms describe delivered best-effort events. They are not a durable audit log or direct final-outcome channel.
 - `solti_taskvisor_ownership_retirements_total` and `solti_taskvisor_ownership_retired_units_total` count delivered permanent-capacity retirement events. Use `SupervisorApi::ownership_snapshot()` for current configured, effective, available, waiter, and cleanup values because the event path is best-effort.
 - `solti_core_tasks_by_phase` reads current retained SDK state at collection time, including retained terminal tasks and internal Embedded tasks. It is not a physical-process count.
@@ -223,7 +208,7 @@ It clears tracking and exports `solti_taskvisor_attempts_in_flight=NaN`; later c
 An overflow for another subscriber does not invalidate this subscriber.
 The default subscriber queue capacity is 2048 and can be changed through `with_queue_capacity`.
 
-Runner build contexts, API builders, and discovery configuration install sticky panic containment around configured metrics callbacks.
+Runner build contexts install sticky panic containment around configured metrics callbacks.
 After the first observed backend panic, later calls through that boundary drop updates without invoking the backend again.
 Calls already running concurrently can still finish or panic.
 This does not serialize callbacks, protect direct application calls to the backend, or isolate `panic = "abort"`.
@@ -264,7 +249,7 @@ Cancellation requests graceful HTTP shutdown.
 The application still owns joining core shutdown and any runner-specific cleanup.
 
 The endpoint serves only `GET /metrics`. `HEAD /metrics` returns `405` without gathering.
-It is plaintext and unauthenticated; Task API access-control hooks do not apply to it.
+It is plaintext and unauthenticated; control-plane credentials do not apply to it.
 The application owns a controlled bind address or an appropriate external network/authenticated-TLS boundary.
 
 ## Bound scrapes, not arbitrary collector code
@@ -300,7 +285,7 @@ The endpoint reports scrape outcomes through structured tracing rather than regi
 Unwinding collector panics can become `500`; an aborting panic cannot be isolated.
 The detailed [server contract](../crates/solti-prometheus/src/server.rs) also describes containment for tracing and hostile panic payloads.
 
-Source: [logger installation](../crates/solti-observe/src/logger/log.rs), [timezone refresh](../crates/solti-observe/src/logger/tasks/timezone_sync.rs), [runner build context](../crates/solti-runner/src/context.rs), [metrics features](../crates/solti-prometheus/Cargo.toml), [Taskvisor subscriber](../crates/solti-prometheus/src/subscriber.rs), [state collector](../crates/solti-prometheus/src/state.rs), [API metrics contract](../crates/solti-api/src/metrics.rs), and [scrape server](../crates/solti-prometheus/src/server.rs).
+Source: [logger installation](../crates/solti-observe/src/logger/log.rs), [timezone refresh](../crates/solti-observe/src/logger/tasks/timezone_sync.rs), [runner build context](../crates/solti-runner/src/context.rs), [metrics features](../crates/solti-prometheus/Cargo.toml), [Taskvisor subscriber](../crates/solti-prometheus/src/subscriber.rs), [state collector](../crates/solti-prometheus/src/state.rs), and [scrape server](../crates/solti-prometheus/src/server.rs).
 
 ## Run the examples
 
@@ -311,7 +296,6 @@ cargo run -p solti-observe --example text_logging
 cargo run -p solti-observe --example json_logging
 cargo run -p solti-observe --example timezone_sync --features timezone-sync
 cargo run -p solti-prometheus --example shared_registry
-cargo run -p solti-prometheus --example adapter_metrics --features api,discover,runner
 cargo run -p solti-prometheus --example metrics_server --features server
 ```
 

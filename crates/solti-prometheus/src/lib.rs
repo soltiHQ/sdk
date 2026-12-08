@@ -11,8 +11,6 @@
 //!
 //! ```text
 //! solti-runner ─────► PrometheusRunnerMetrics ───────────┐
-//! solti-api ────────► PrometheusApiMetrics ──────────────┤
-//! solti-discover ───► PrometheusDiscoverMetrics ─────────┤
 //! Taskvisor events ─► PrometheusTaskvisorSubscriber ─────┤
 //! solti-core state ─► PrometheusCoreStateCollector ──────┤
 //! build / process ──► registration functions ────────────┤
@@ -26,8 +24,6 @@
 //!
 //! | Feature                | Input              | Public API                       |
 //! |------------------------|--------------------|----------------------------------|
-//! | `api`                  | API metrics trait  | `PrometheusApiMetrics`           |
-//! | `discover`             | Discovery metrics  | `PrometheusDiscoverMetrics`      |
 //! | `process`              | Current process    | `register_process_collector`     |
 //! | `runner`               | Runner metrics     | `PrometheusRunnerMetrics`        |
 //! | `server`               | Shared registry    | `server`, `server_with_config`   |
@@ -71,13 +67,7 @@
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
-#[cfg(any(
-    feature = "api",
-    feature = "discover",
-    feature = "runner",
-    feature = "state",
-    feature = "taskvisor"
-))]
+#[cfg(any(feature = "runner", feature = "state", feature = "taskvisor"))]
 mod register;
 
 #[cfg(feature = "taskvisor")]
@@ -100,18 +90,6 @@ pub use backend::PrometheusRunnerMetrics;
 
 mod info;
 pub use info::register_build_info;
-
-#[cfg(feature = "discover")]
-mod discover;
-#[cfg(feature = "discover")]
-#[cfg_attr(docsrs, doc(cfg(feature = "discover")))]
-pub use discover::PrometheusDiscoverMetrics;
-
-#[cfg(feature = "api")]
-mod api;
-#[cfg(feature = "api")]
-#[cfg_attr(docsrs, doc(cfg(feature = "api")))]
-pub use api::PrometheusApiMetrics;
 
 #[cfg(feature = "server")]
 mod server;

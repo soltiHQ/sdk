@@ -13,12 +13,9 @@
 #   solti-chain       - solti-model, solti-runner, taskvisor
 #   solti-exec        - optional: solti-model, solti-runner, taskvisor (`subprocess` feature)
 #   solti-core        - solti-model, solti-runner, taskvisor (`controller` feature)
-#   solti-api         - solti-model; optional: solti-core (`core-adapter`),
-#                       solti-tls (`grpc-tls`)
-#   solti-discover    - optional: solti-model, taskvisor (transport features),
-#                       solti-tls (`tls` feature)
+#   solti-control     - solti-core, solti-model, taskvisor; optional: solti-tls (`tls`)
 #   solti-prometheus  - optional: solti-runner, taskvisor (default features), solti-model,
-#                       solti-core, solti-api, solti-discover
+#                       solti-core
 #   solti             - optional umbrella over every SDK crate; publish last
 #
 # When adding a publishable crate, insert it at its correct topological position.
@@ -32,7 +29,6 @@ solti-runner
 solti-chain
 solti-exec
 solti-core
-solti-api
-solti-discover
+solti-control
 solti-prometheus
 solti

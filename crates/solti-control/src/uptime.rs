@@ -1,6 +1,6 @@
 //! # Agent uptime
 //!
-//! [`UptimeSource`] supplies the value sent in each discovery request.
+//! [`UptimeSource`] supplies the value sent in each Poll request.
 //! The application chooses the uptime epoch.
 //!
 //! ```text
@@ -8,9 +8,9 @@
 //!             │ creates
 //!             ▼
 //!       UptimeSource
-//!             │ read on every attempt
+//!             │ read on every Poll
 //!             ▼
-//! SyncRequest.uptime_seconds
+//! PollRequest.uptime_seconds
 //! ```
 //!
 //! [`MonotonicUptime`] starts its epoch at construction.
@@ -18,17 +18,17 @@
 
 use std::time::Instant;
 
-/// Supplies the monotonic elapsed time reported by discovery heartbeats.
+/// Supplies the monotonic elapsed time reported with every Poll.
 ///
 /// The composition root owns the epoch.
-/// It passes a shared source to [`sync`](crate::sync).
+/// It passes a shared source to [`Control::new`](crate::Control::new).
 ///
 /// A closure returning `u64` also implements this trait.
 pub trait UptimeSource: Send + Sync + 'static {
     /// Returns elapsed whole seconds since the application-owned epoch.
     ///
-    /// Discovery rejects values above `i64::MAX` before transport because the
-    /// discovery v1 wire field is a signed 64-bit integer.
+    /// The wire field is a signed 64-bit integer, so values above `i64::MAX`
+    /// are sent as `i64::MAX`.
     fn uptime_seconds(&self) -> u64;
 }
 
@@ -44,7 +44,7 @@ where
 /// Monotonic uptime clock starting at construction.
 ///
 /// Create it at the chosen agent lifecycle boundary.
-/// Share it with discovery through [`std::sync::Arc`].
+/// Share it with [`Control`](crate::Control) through [`std::sync::Arc`].
 ///
 /// It is independent of `solti-core` construction.
 #[derive(Debug)]

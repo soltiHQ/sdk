@@ -24,11 +24,10 @@ for the complete feature map.
 | [`solti-exec`](../crates/solti-exec/src/lib.rs) | Feature-gated `subprocess`, `container`, `host`, `isolation`; runner registration, engine contracts and native adapter | [Subprocesses](subprocesses.md), [containers and isolation](containers-and-isolation.md) |
 | [`solti-cron`](../crates/solti-cron/src/lib.rs) | `CronSchedule`, `CronTask`, `CronError`, UTC instants and IANA zones | [Calendars](cron-scheduling.md) |
 | [`solti-chain`](../crates/solti-chain/src/lib.rs) | `ChainSpec`, `ChainStep`, `FailureTransition`, `FailureMode`, `ChainRunner`, `register_chain_runner` | [Chains](chains.md) |
-| [`solti-api`](../crates/solti-api/src/lib.rs) | `ApiHandler`, auth identity/requests/hooks, `ApiError`; optional `SupervisorApiAdapter`, `HttpApi`, `GrpcApi`, TLS adapter; metrics port | [Task API](serving-api.md), [TLS and authentication](tls-and-authentication.md) |
-| [`solti-discover`](../crates/solti-discover/src/lib.rs) | Protocol constants, `DiscoverError`, `Retryability`, metrics port; transport-gated endpoints, `DiscoverConfig`, `sync`, uptime source | [Discovery](discovery.md) |
+| [`solti-control`](../crates/solti-control/src/lib.rs) | `Control`, `ControlConfig`, `ControlConfigBuilder`, `ControlError`, `MonotonicUptime`, `UptimeSource`, `MANAGED_BY_LABEL`, `managed_by_value`, `store_of`; optional `tls` | [Control plane](control-plane.md), [TLS and authentication](tls-and-authentication.md) |
 | [`solti-tls`](../crates/solti-tls/src/lib.rs) | `PemSource`, `PrivateKeySource`, `TlsIdentity`, `TrustRoots`, client/server configurations and loaded forms, typed errors | [TLS and authentication](tls-and-authentication.md) |
 | [`solti-observe`](../crates/solti-observe/src/lib.rs) | `LoggerConfig`, format/level/timezone, `init_logger`; optional `timezone_sync` | [Observability](observability.md) |
-| [`solti-prometheus`](../crates/solti-prometheus/src/lib.rs) | `Registry`, build-info registration; optional runner/API/discovery adapters, Taskvisor subscriber, core/process collectors, exporter/configuration | [Observability](observability.md) |
+| [`solti-prometheus`](../crates/solti-prometheus/src/lib.rs) | `Registry`, build-info registration; optional runner adapter, Taskvisor subscriber, core/process collectors, exporter/configuration | [Observability](observability.md) |
 
 The standalone Taskvisor contract is an upstream dependency. Its
 [public API](https://docs.rs/taskvisor/0.9.0/taskvisor/) owns `TaskRef`,
@@ -40,8 +39,7 @@ interfaces. Those are not aliases for model resource names or core TaskRun value
 - [Model architecture](../crates/solti-model/ARCHITECTURE.md): resource fields, validation, desired/observed state, collection values.
 - [Core architecture](../crates/solti-core/ARCHITECTURE.md): commit, reconciliation, runtime projection, state/output and cleanup.
 - [Exec architecture](../crates/solti-exec/ARCHITECTURE.md): attempt ownership, host process controls, container engine and native implementation.
-- [Task API contract](../crates/solti-api/CONTRACT.md): public operations, errors, transport shapes, streams, and adapter visibility.
-- [Discovery contract](../crates/solti-discover/CONTRACT.md): advertised identity, heartbeat protocol, retries, and lifecycle.
+- [Control README](../crates/solti-control/README.md): the Podium pull client, its entry points and behavior.
 - [Runner README](../crates/solti-runner/README.md) and [chain README](../crates/solti-chain/README.md): build contracts and composition.
 - [TLS README](../crates/solti-tls/README.md), [observe README](../crates/solti-observe/README.md), and [Prometheus README](../crates/solti-prometheus/README.md): optional boundary-specific integrations.
 
@@ -56,7 +54,7 @@ From the repository root, for example:
 
 ```sh
 cargo doc -p solti-core --no-deps --locked
-cargo doc -p solti --no-deps --locked --features core,exec-subprocess,api-core-adapter,api-http
+cargo doc -p solti --no-deps --locked --features core,exec-subprocess,control
 ```
 
 The first command documents the core package. The second documents the facade

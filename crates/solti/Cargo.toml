@@ -1,7 +1,7 @@
 [package]
 name = "solti"
 
-description   = "Modular Rust SDK for building task execution agents with pluggable runtimes and HTTP/gRPC APIs."
+description   = "Modular Rust SDK for building task execution agents with pluggable runtimes and a pull-model control-plane client."
 keywords      = ["task", "supervisor", "orchestration", "agent", "tokio"]
 categories    = ["asynchronous", "concurrency", "network-programming"]
 documentation = "https://docs.rs/solti"
@@ -45,18 +45,8 @@ exec-subprocess   = [
     "solti-exec/subprocess",
 ]
 
-api              = ["dep:solti-api", "model"]
-api-core-adapter = ["api", "core", "solti-api/core-adapter"]
-api-grpc         = ["api", "solti-api/grpc"]
-api-grpc-tls     = ["api-grpc", "tls", "solti-api/grpc-tls"]
-api-http         = ["api", "solti-api/http"]
-
-discover          = ["dep:solti-discover"]
-discover-grpc     = ["discover", "model", "taskvisor", "solti-discover/grpc"]
-discover-grpc-tls = ["discover-grpc", "discover-tls"]
-discover-http     = ["discover", "model", "taskvisor", "solti-discover/http"]
-discover-http-tls = ["discover-http", "discover-tls"]
-discover-tls      = ["discover", "tls", "solti-discover/tls"]
+control     = ["dep:solti-control", "core"]
+control-tls = ["control", "tls", "solti-control/tls"]
 
 observe               = ["dep:solti-observe"]
 observe-journald      = ["observe", "solti-observe/journald"]
@@ -68,9 +58,7 @@ observe-timezone-sync = [
     "solti-observe/timezone-sync",
 ]
 
-prometheus-api                  = ["prometheus-base", "api", "solti-prometheus/api"]
 prometheus-base                 = ["dep:solti-prometheus"]
-prometheus-discover             = ["prometheus-base", "discover", "solti-prometheus/discover"]
 prometheus-process              = ["prometheus-base", "solti-prometheus/process"]
 prometheus-runner               = ["prometheus-base", "runner", "solti-prometheus/runner"]
 prometheus-server               = [
@@ -97,8 +85,6 @@ prometheus = [
     "prometheus-taskvisor-controller",
 ]
 prometheus-full = [
-    "prometheus-api",
-    "prometheus-discover",
     "prometheus-process",
     "prometheus-runner",
     "prometheus-server",
@@ -107,13 +93,9 @@ prometheus-full = [
 ]
 
 full = [
-    "api-core-adapter",
-    "api-grpc-tls",
-    "api-http",
     "chain",
+    "control-tls",
     "cron",
-    "discover-grpc-tls",
-    "discover-http-tls",
     "exec-containerd",
     "exec-seccomp",
     "exec-subprocess",
@@ -128,11 +110,10 @@ full = [
 ]
 
 [dependencies]
-solti-api        = { workspace = true, optional = true }
 solti-chain      = { workspace = true, optional = true }
+solti-control    = { workspace = true, optional = true }
 solti-core       = { workspace = true, optional = true }
 solti-cron       = { workspace = true, optional = true }
-solti-discover   = { workspace = true, optional = true }
 solti-exec       = { workspace = true, optional = true }
 solti-model      = { workspace = true, optional = true }
 solti-observe    = { workspace = true, optional = true }
@@ -143,7 +124,6 @@ solti-tls        = { workspace = true, optional = true }
 taskvisor = { workspace = true, optional = true }
 
 [dev-dependencies]
-rcgen       = { workspace = true }
 schemars    = { workspace = true }
 serde       = { workspace = true, features = ["derive"] }
 serde_json   = { workspace = true }
@@ -153,24 +133,8 @@ tracing      = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
 [[example]]
-name              = "agent_grpc"
-required-features = ["api-core-adapter", "api-grpc", "exec-subprocess"]
-
-[[example]]
-name              = "agent_grpc_mtls"
-required-features = ["api-core-adapter", "api-grpc-tls", "exec-subprocess"]
-
-[[example]]
-name              = "agent_http"
-required-features = ["api-core-adapter", "api-http", "exec-subprocess"]
-
-[[example]]
 name              = "agent_podium"
-required-features = ["api-core-adapter", "api-http", "discover-http", "exec-subprocess"]
-
-[[example]]
-name              = "agent_http_discovery"
-required-features = ["api-core-adapter", "api-http", "discover-http", "exec-subprocess"]
+required-features = ["control", "exec-subprocess"]
 
 [[example]]
 name              = "operations_observe"

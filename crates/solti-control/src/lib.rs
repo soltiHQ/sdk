@@ -6,8 +6,58 @@
 //!
 //! ## Start Here
 //!
-//! Use [`ControlConfig::builder`] to capture the validated client settings.
+//! 1. Build the settings with [`ControlConfig::builder`] and `build()`.
+//! 2. Create [`Control::new`] with the config and a shared [`UptimeSource`], for example [`MonotonicUptime`].
+//! 3. Pass [`Control::state_sink`] and [`Control::output_sink`] to the supervisor builder
+//!    (`SupervisorApiBuilder::with_state_sink` and `with_output_sink`) before it starts.
+//! 4. Call [`Control::start`] with the started supervisor; it creates the embedded tasks
+//!    `solti-control-poll`, `solti-control-report` and `solti-control-logs`.
+//!
 //! Use [`managed_by_value`] and [`store_of`] to mark and recognize tasks owned by a Podium store.
+//!
+//! ```rust,no_run
+//! use std::sync::Arc;
+//!
+//! use solti_control::{Control, ControlConfig, MonotonicUptime};
+//! use solti_core::SupervisorApi;
+//! use solti_model::AgentId;
+//! use solti_runner::RunnerRouter;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let router = RunnerRouter::new();
+//! let config = ControlConfig::builder(
+//!     AgentId::new("agent-1")?,
+//!     "Agent 1",
+//!     "https://podium.example.com",
+//!     router.capabilities(),
+//! )
+//! .build()?;
+//! let control = Control::new(config, Arc::new(MonotonicUptime::new()))?;
+//! let api = Arc::new(
+//!     SupervisorApi::builder(router)
+//!         .with_state_sink(control.state_sink())
+//!         .with_output_sink(control.output_sink())
+//!         .start()
+//!         .await?,
+//! );
+//! control.start(&api).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Behavior
+//!
+//! - The agent opens every connection and listens on no port.
+//! - Poll holds up to 25 s on the server ([`POLL_WAIT_MS`]) and returns the desired task set.
+//! - Tasks labeled [`MANAGED_BY_LABEL`] by the agent's Podium store are reconciled;
+//!   tasks without the label are never touched.
+//!   Tasks of another store are orphans, kept until Podium sends `purge_orphans`.
+//! - Reports go out about every second when something changed, in full every 5 minutes
+//!   and after start, reconnect or a store change.
+//! - Logs flush about every second or at 256 KiB. The buffer budget is 8 MiB of encoded
+//!   records; the oldest records are dropped first and reported as lagged.
+//!   One upload is at most 1 MiB.
+//! - Every failed call is retried with backoff and honors `RetryInfo`.
 //!
 //! ## Credential Transport
 //!

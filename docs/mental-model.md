@@ -27,7 +27,7 @@ Taskvisor can run more than one attempt of that work under the selected policy.
 `solti-model` defines the resource contracts; `solti-runner` defines construction;
 `solti-core` connects them to Taskvisor.
 The [architecture map](architecture.md) identifies the optional execution,
-transport, discovery, and operations components.
+control-plane, and operations components.
 
 ## Name each identity
 

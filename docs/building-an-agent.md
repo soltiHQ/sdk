@@ -1,6 +1,6 @@
 ---
 title: Build an agent
-description: Assemble execution, desired-state runtime, network intake, discovery, and operations under one application-owned lifecycle.
+description: Assemble execution, desired-state runtime, the Podium control plane, and operations under one application-owned lifecycle.
 ---
 
 # Build an agent
@@ -16,32 +16,30 @@ Choose the process you need, then retain the handles that own its lifetime.
 | Model | Shared manifests, capabilities, identities, policies, and tokens | Application names, workload data, credentials, and desired changes. |
 | Runner and exec or a custom runner | Routing and executable TaskRef construction | Registration order, backend configuration, platform authority, and backend cleanup handles. |
 | Core | Resource storage, reconciliation, observation, and supervised work | When to start it, which limits/sinks/subscribers to install, and when to join shutdown. |
-| API | Router/service and a handler contract; optional core adapter | Listener, server task, TLS placement, authorization policy, intake shutdown, and active-connection drain. |
-| Discovery | Outbound heartbeat manifest and TaskRef; sends requested workload schemas in follow-ups | Actual advertised address, control-plane address, identity, capabilities, revision, and submission of the task. |
+| Control | Outbound pull client: polls Podium for desired tasks, reports state, uploads logs through three embedded tasks | Podium endpoint, identity, token and TLS material, uptime epoch, sink installation, and starting the client. |
 | Observe and Prometheus | Logger, producer adapters, collectors, exporter/maintenance tasks | Global initialization, shared registry, injection points, endpoint access, and service supervision. |
 | TLS | Loaded identity and trust configuration | Certificate distribution, listener/client installation, and rotation/reload policy. |
 
 ## Assemble the runtime
 
-The complete [HTTP agent](../crates/solti/examples/agent_http.rs) demonstrates
+The complete [Podium agent](../crates/solti/examples/agent_podium.rs) demonstrates
 this composition:
 
-1. Bind the application-owned listener.
-2. Build a `RunnerRouter` and register the subprocess runner.
-3. Retain the returned subprocess runner handle.
-4. Start `SupervisorApi` with the configured router.
-5. Wrap it in `Arc`, then in `SupervisorApiAdapter` for the API handler boundary.
-6. Build `HttpApi` and mount its router in the application server.
-7. Stop intake through the server's shutdown signal, then join core and backend cleanup.
+1. Build a `RunnerRouter` and register the subprocess runner.
+2. Retain the returned subprocess runner handle.
+3. Build `ControlConfig` from the identity, the Podium endpoint and `router.capabilities()`, then create `Control`.
+4. Start `SupervisorApi` with the router, `Control::state_sink` and `Control::output_sink`.
+5. Wrap it in `Arc` and call `Control::start`.
+6. On a signal, shut down core, then join the subprocess runner's finalizer.
 
 ```sh
-cargo run -p solti --example agent_http --locked --features api-core-adapter,api-http,exec-subprocess
+cargo run -p solti --example agent_podium --locked --features control,exec-subprocess
 ```
 
-The example binds `127.0.0.1:8085` and serves `/openapi.json` from an
-application-added route. It has no authentication or TLS.
-Use [Task API](serving-api.md) for the current request and UID-bound output commands,
-and [TLS and authentication](tls-and-authentication.md) before exposing a service.
+The example opens a plaintext gRPC connection to `http://127.0.0.1:50061` and listens on no port.
+It needs a running Podium; see its [walkthrough](../crates/solti/examples/podium/README.md).
+Use [Connect an agent to Podium](control-plane.md) for configuration, tokens and TLS,
+and [TLS and authentication](tls-and-authentication.md) before leaving loopback.
 
 ## Connect observations before starting work
 
@@ -61,41 +59,27 @@ See [observability](observability.md) for the distinct producer and service life
 
 ## Add maintenance as Embedded work
 
-Discovery, timezone refresh, and the Prometheus exporter can return or construct
+Timezone refresh and the Prometheus exporter can return or construct
 Embedded work. Pass the matching manifest and TaskRef to
 `create_embedded_task`. Enabling their features alone does not start them.
+`Control::start` creates its own embedded tasks.
 
 ```mermaid
 flowchart TB
-accTitle: One agent with independent inbound and outbound paths
-accDescr: The application connects an inbound Task API and supervised maintenance to one core runtime; discovery advertises the registered capabilities to another endpoint.
-Clients["Task clients"] --> Server["Application listener and API"]
-Server --> Adapter["SupervisorApiAdapter"]
-Adapter --> Core["SupervisorApi"]
-Core --> Routed["Routed workload attempts"]
+accTitle: One agent with an outbound control path and supervised maintenance
+accDescr: The application connects the control client and supervised maintenance to one core runtime; the control client pulls desired state from Podium and reports back.
+Core["SupervisorApi"] --> Routed["Routed workload attempts"]
 Core --> Maint["Embedded maintenance attempts"]
-Maint --> Discovery["Discovery heartbeat"]
-Discovery --> Plane["External control plane"]
-Router["Registered runner capabilities"] --> Discovery
+Core --> Control["Control embedded tasks"]
+Control -->|"Poll, Report, UploadLogs"| Plane["Podium"]
+Router["Registered runner capabilities"] --> Control
 Maint --> Exporter["Prometheus exporter"]
 Maint --> Zone["Timezone refresh"]
 ```
 
 The diagram shows composition options, not a requirement to enable all of them.
-Embedded resources are visible to the application's core API but are hidden by
-the public core adapter. They still consume core and Taskvisor resources.
-
-The [discovered HTTP agent](../crates/solti/examples/agent_http_discovery.rs)
-uses `supervisor.runner_capabilities()` and an independent outbound endpoint:
-
-```sh
-cargo run -p solti --example agent_http_discovery --locked --features api-core-adapter,api-http,discover-http,exec-subprocess
-```
-
-That program requires a compatible discovery HTTP server at `SOLTI_CONTROL_PLANE`
-or its documented loopback default. It does not implement the control plane.
-Advertising an address does not bind it or prove that remote clients can reach it.
-See [discovery](discovery.md).
+Embedded resources, including the control tasks, consume core and Taskvisor resources.
+The control client never touches tasks without its Podium store label.
 
 ## Separate readiness boundaries
 
@@ -105,22 +89,21 @@ See [discovery](discovery.md).
 | `SupervisorApiBuilder::start` returned | Core and its owned runtime workers started. |
 | Runner capabilities were read | Registered workload types, with schema fingerprints, and labels are available. |
 | Maintenance manifest was committed | Desired state exists; its attempt may not have started. |
-| API request completed | That request reached its handler/transport result boundary. |
-| Heartbeat completed successfully | That discovery attempt received an accepted response. |
+| Poll returned | Podium answered with a desired set; applying it is a separate step. |
+| Report accepted | Podium received that report, not that a task succeeded. |
 
 None of these alone proves every backend, dependency, remote route, or future
 workload is ready. The application defines its service readiness contract.
 
 ## Own shutdown across services
 
-The HTTP examples retain errors from serving, core shutdown, and subprocess
-finalization separately. They attempt both cleanup steps before propagating the
-earlier server error. That prevents an early `?` from skipping the later cleanup call.
+The Podium example retains errors from its run, core shutdown, and subprocess
+finalization separately. It attempts both cleanup steps before propagating the
+earlier error. That prevents an early `?` from skipping the later cleanup call.
 
-For an application with long-lived watch/output connections, the server drain
-and core stream closure also need coordination. Stopping new HTTP intake does
-not close every existing stream. Waiting for those streams before requesting
-the shutdown that closes them can stall an otherwise graceful server drain.
+Core shutdown also stops the embedded control tasks, which hold only a weak reference to the supervisor.
+For an application that serves its own long-lived watch or output connections, the server drain
+and core stream closure need coordination: stopping new intake does not close existing streams.
 The server's connection policy and outer shutdown deadline belong to the binary.
 
 Core shutdown cancels supervised work and drains its configured persistence
@@ -133,7 +116,6 @@ See [cancellation and shutdown](cancellation-and-shutdown.md),
 [subprocess cleanup](subprocesses.md), and [production boundaries](production-boundaries.md).
 
 Source: [core builder](../crates/solti-core/src/supervisor/builder.rs),
-[HTTP assembly](../crates/solti/examples/agent_http.rs),
-[discovery assembly](../crates/solti/examples/agent_http_discovery.rs),
+[Podium assembly](../crates/solti/examples/agent_podium.rs),
 [logging assembly](../crates/solti/examples/operations_observe.rs), and
 [metrics assembly](../crates/solti/examples/operations_prometheus.rs).

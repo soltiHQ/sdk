@@ -412,7 +412,7 @@ They can contain non-UTF-8 data.
 `skippedBytes` reports retained payload bytes lost with lagged events.
 
 The model does not publish, retain, or subscribe to output.
-`solti-api` maps the domain events to its separate protobuf shape.
+`solti-control` maps the domain events to its separate protobuf shape for log upload.
 
 ## Use bearer tokens
 

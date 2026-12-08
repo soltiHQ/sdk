@@ -766,7 +766,7 @@ Checked configuration uses `ConfigError`.
 ### Internal examples
 
 These examples exercise only desired state, reconciliation, collections, and live output.
-They do not expose a network API, perform discovery, or add durable storage.
+They do not expose a network API, connect to a control plane, or add durable storage.
 Each example starts with a text flow diagram, then explains its inputs, transitions, and result.
 
 Start with a routed workload and its live output:
@@ -791,7 +791,7 @@ cargo run -p solti-core --example collections
 ### Full examples
 
 Application-level compositions live in the [`solti` examples](https://github.com/soltiHQ/sdk/tree/main/crates/solti/examples).
-They combine core with concrete execution runners, discovery, observability, and the agent API.
+They combine core with concrete execution runners, the Podium control client, and observability.
 
 ## Contributor guide
 

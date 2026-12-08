@@ -42,8 +42,7 @@ navigation:
 
   - title: Expose and connect
     pages:
-      - serving-api
-      - discovery
+      - control-plane
       - tls-and-authentication
 
   - title: Operate

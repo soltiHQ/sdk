@@ -183,7 +183,7 @@
 //!
 //! - `solti-runner` consumes [`TaskSpec`] and [`TaskWorkload`] to build executable tasks.
 //! - `solti-core` manages [`Task`] lifecycle and state transitions.
-//! - `solti-api` serializes model types over gRPC and HTTP.
+//! - `solti-control` converts model types to and from the Podium gRPC protocol.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
