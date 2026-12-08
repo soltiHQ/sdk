@@ -51,12 +51,21 @@ impl Runner for ExampleRunner {
 }
 
 pub(crate) async fn supervisor() -> SupervisorApi {
+    start(None).await
+}
+
+pub(crate) async fn supervisor_with_sink(sink: solti_core::TaskStateSinkHandle) -> SupervisorApi {
+    start(Some(sink)).await
+}
+
+async fn start(sink: Option<solti_core::TaskStateSinkHandle>) -> SupervisorApi {
     let mut router = RunnerRouter::new();
     router.register(Arc::new(ExampleRunner)).unwrap();
-    SupervisorApi::builder(router)
-        .start()
-        .await
-        .expect("SupervisorApiBuilder::start")
+    let mut builder = SupervisorApi::builder(router);
+    if let Some(sink) = sink {
+        builder = builder.with_state_sink(sink);
+    }
+    builder.start().await.expect("SupervisorApiBuilder::start")
 }
 
 pub(crate) fn manifest(

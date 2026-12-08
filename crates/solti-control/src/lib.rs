@@ -31,6 +31,7 @@ mod config;
 mod convert;
 mod error;
 mod reconcile;
+mod report;
 #[cfg(test)]
 mod test_support;
 mod uptime;
