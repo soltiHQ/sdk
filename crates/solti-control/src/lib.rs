@@ -30,6 +30,9 @@
 mod config;
 mod convert;
 mod error;
+mod reconcile;
+#[cfg(test)]
+mod test_support;
 mod uptime;
 
 pub use config::{

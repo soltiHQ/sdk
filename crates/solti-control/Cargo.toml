@@ -37,9 +37,13 @@ thiserror   = { workspace = true }
 tonic       = { workspace = true }
 tonic-prost = { workspace = true }
 tonic-types = { workspace = true }
+tracing     = { workspace = true }
 
 [dev-dependencies]
-solti-chain = { workspace = true }
+solti-chain  = { workspace = true }
+solti-runner = { workspace = true }
+taskvisor    = { workspace = true }
+tokio        = { workspace = true, features = ["macros", "rt", "time"] }
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }

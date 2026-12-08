@@ -2484,12 +2484,16 @@ dependencies = [
  "solti-chain",
  "solti-core",
  "solti-model",
+ "solti-runner",
  "solti-tls",
+ "taskvisor",
  "thiserror 2.0.20",
+ "tokio",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
  "tonic-types",
+ "tracing",
 ]
 
 [[package]]
