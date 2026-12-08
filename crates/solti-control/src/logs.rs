@@ -140,6 +140,29 @@ impl LogBuffer {
                 out.push(entry.record);
             }
         }
+        let queued: HashSet<Key> = state.queue.iter().map(|e| record_key(&e.record)).collect();
+        let orphans: Vec<Key> = state
+            .lost
+            .keys()
+            .filter(|key| !queued.contains(*key))
+            .cloned()
+            .collect();
+        for key in orphans {
+            if !out.is_empty() && used.saturating_add(META_SIZE) > max_bytes {
+                break;
+            }
+            used = used.saturating_add(META_SIZE);
+            if let Some((skipped, skipped_bytes)) = state.lost.remove(&key) {
+                out.push(LogRecord {
+                    task_name: key.0,
+                    task_uid: key.1,
+                    kind: Some(Kind::Lagged(Lagged {
+                        skipped,
+                        skipped_bytes,
+                    })),
+                });
+            }
+        }
         out
     }
 
@@ -188,7 +211,7 @@ impl LogBuffer {
             if size > self.capacity {
                 state.lose(&record, size);
             } else {
-                while state.bytes + size > self.capacity {
+                while state.bytes + size > self.capacity && !state.queue.is_empty() {
                     state.evict_front();
                 }
                 state.bytes += size;
@@ -334,6 +357,155 @@ mod tests {
         assert!(matches!(first[0].kind, Some(Kind::Lagged(_))));
         let rest = buffer.take(usize::MAX);
         assert!(rest.iter().all(|r| matches!(r.kind, Some(Kind::Chunk(_)))));
+    }
+
+    fn push_to(buffer: &LogBuffer, task: &str, uid: &str, seq: u64) {
+        buffer.track(&id(task), &Uid::new(uid).unwrap(), true);
+        buffer.push(&id(task), &Uid::new(uid).unwrap(), chunk(seq, 100));
+    }
+
+    fn tag(record: &LogRecord) -> String {
+        match &record.kind {
+            Some(Kind::Chunk(c)) => format!("{}/{}#{}", record.task_name, record.task_uid, c.seq),
+            Some(Kind::Lagged(l)) => format!(
+                "{}/{}!{}:{}",
+                record.task_name, record.task_uid, l.skipped, l.skipped_bytes
+            ),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn tags(records: &[LogRecord]) -> Vec<String> {
+        records.iter().map(tag).collect()
+    }
+
+    #[test]
+    fn loss_is_isolated_per_task_and_uid() {
+        let buffer = LogBuffer::new(300);
+        push_to(&buffer, "a", "u1", 0);
+        push_to(&buffer, "a", "u1", 1);
+        push_to(&buffer, "a", "u2", 0);
+        push_to(&buffer, "b", "u1", 0);
+        assert_eq!(
+            tags(&buffer.take(usize::MAX)),
+            ["a/u1!1:100", "a/u1#1", "a/u2#0", "b/u1#0"]
+        );
+    }
+
+    #[test]
+    fn loss_accumulates_across_eviction_episodes() {
+        let buffer = tracked(300);
+        feed(&buffer, 5);
+        feed(&buffer, 2);
+        let records = buffer.take(usize::MAX);
+        assert_eq!(tag(&records[0]), "a/u1!4:400");
+        assert_eq!(records.len(), 4);
+    }
+
+    #[test]
+    fn evicted_lagged_record_keeps_its_counts() {
+        let buffer = tracked(400);
+        feed(&buffer, 6);
+        let batch = buffer.take(usize::MAX);
+        assert_eq!(tag(&batch[0]), "a/u1!2:200");
+        buffer.put_back(batch);
+        let records = buffer.take(usize::MAX);
+        assert_eq!(tag(&records[0]), "a/u1!2:200");
+        assert_eq!(records.len(), 5);
+    }
+
+    #[test]
+    fn put_back_lagged_then_overflow_accumulates() {
+        let buffer = tracked(400);
+        feed(&buffer, 6);
+        let batch = buffer.take(usize::MAX);
+        buffer.put_back(batch);
+        buffer.push(&id("a"), &uid(), chunk(6, 100));
+        let records = buffer.take(usize::MAX);
+        assert_eq!(tag(&records[0]), "a/u1!3:300");
+        assert_eq!(records.len(), 5);
+    }
+
+    #[test]
+    fn take_budget_counts_lagged_record_size() {
+        let build = || {
+            let buffer = LogBuffer::new(300);
+            push_to(&buffer, "b", "u1", 0);
+            push_to(&buffer, "a", "u1", 0);
+            push_to(&buffer, "b", "u1", 1);
+            push_to(&buffer, "b", "u1", 2);
+            buffer
+        };
+        let buffer = build();
+        assert_eq!(tags(&buffer.take(263)), ["a/u1#0"]);
+        assert_eq!(tags(&buffer.take(263)), ["b/u1!1:100", "b/u1#1"]);
+        let buffer = build();
+        assert_eq!(tags(&buffer.take(264)), ["a/u1#0", "b/u1!1:100", "b/u1#1"]);
+    }
+
+    #[test]
+    fn non_chunk_records_weigh_64_bytes() {
+        let started = || OutputEvent::RunStarted {
+            generation: 1,
+            attempt: 1,
+            started_at: SystemTime::UNIX_EPOCH + Duration::from_millis(1),
+        };
+        let buffer = tracked(128);
+        for _ in 0..3 {
+            buffer.push(&id("a"), &uid(), started());
+        }
+        let records = buffer.take(usize::MAX);
+        assert_eq!(records.len(), 3);
+        assert_eq!(tag(&records[0]), "a/u1!1:64");
+    }
+
+    #[test]
+    fn interleaved_tasks_keep_order_across_put_back() {
+        let buffer = LogBuffer::new(10_000);
+        for seq in 0..3 {
+            push_to(&buffer, "a", "u1", seq);
+            push_to(&buffer, "b", "u1", seq);
+        }
+        let first = buffer.take(250);
+        assert_eq!(tags(&first), ["a/u1#0", "b/u1#0"]);
+        buffer.put_back(first);
+        assert_eq!(tags(&buffer.take(250)), ["a/u1#0", "b/u1#0"]);
+        assert_eq!(
+            tags(&buffer.take(usize::MAX)),
+            ["a/u1#1", "b/u1#1", "a/u1#2", "b/u1#2"]
+        );
+    }
+
+    #[test]
+    fn loss_of_a_silent_task_is_still_reported() {
+        let buffer = LogBuffer::new(200);
+        push_to(&buffer, "a", "u1", 0);
+        push_to(&buffer, "a", "u1", 1);
+        push_to(&buffer, "b", "u1", 0);
+        push_to(&buffer, "b", "u1", 1);
+        assert_eq!(
+            tags(&buffer.take(usize::MAX)),
+            ["b/u1#0", "b/u1#1", "a/u1!2:200"]
+        );
+        assert!(buffer.take(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn oversized_record_is_reported_as_loss() {
+        let buffer = tracked(100);
+        buffer.push(&id("a"), &uid(), chunk(0, 150));
+        assert_eq!(tags(&buffer.take(usize::MAX)), ["a/u1!1:150"]);
+    }
+
+    #[test]
+    fn orphan_lagged_respects_budget() {
+        let buffer = LogBuffer::new(200);
+        push_to(&buffer, "a", "u1", 0);
+        push_to(&buffer, "a", "u1", 1);
+        push_to(&buffer, "b", "u1", 0);
+        push_to(&buffer, "b", "u1", 1);
+        assert_eq!(tags(&buffer.take(200)), ["b/u1#0", "b/u1#1"]);
+        assert_eq!(tags(&buffer.take(200)), ["a/u1!2:200"]);
     }
 
     #[tokio::test]
