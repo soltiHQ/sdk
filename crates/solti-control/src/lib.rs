@@ -30,6 +30,7 @@
 mod config;
 mod convert;
 mod error;
+mod logs;
 mod reconcile;
 mod report;
 #[cfg(test)]
