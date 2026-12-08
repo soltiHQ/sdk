@@ -28,6 +28,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod config;
+mod convert;
 mod error;
 mod uptime;
 
@@ -39,6 +40,9 @@ pub use uptime::{MonotonicUptime, UptimeSource};
 
 #[allow(dead_code, missing_docs, clippy::all)]
 pub(crate) mod proto {
+    pub(crate) use solti::agent::v1 as agent;
+    pub(crate) use solti::task::v1 as task;
+
     pub(crate) mod solti {
         pub(crate) mod task {
             pub(crate) mod v1 {

@@ -2480,6 +2480,8 @@ version = "0.0.9"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
+ "serde_json",
+ "solti-chain",
  "solti-core",
  "solti-model",
  "solti-tls",

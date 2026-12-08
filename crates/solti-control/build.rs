@@ -35,6 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        .bytes(".solti.task.v1.OutputChunk.line")
         .emit_rerun_if_changed(false)
         .out_dir(&out_dir)
         .compile_with_config(prost, &protos, &[PathBuf::from(PROTO_INCLUDE_ROOT)])?;

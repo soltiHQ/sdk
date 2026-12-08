@@ -32,10 +32,14 @@ solti-model = { workspace = true }
 solti-tls   = { workspace = true, optional = true }
 
 prost       = { workspace = true }
+serde_json  = { workspace = true }
 thiserror   = { workspace = true }
 tonic       = { workspace = true }
 tonic-prost = { workspace = true }
 tonic-types = { workspace = true }
+
+[dev-dependencies]
+solti-chain = { workspace = true }
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }
