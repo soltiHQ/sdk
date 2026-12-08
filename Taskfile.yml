@@ -10,7 +10,7 @@ includes:
 
 vars:
   proto_repo: https://github.com/soltiHQ/proto.git
-  proto_ref: v0.2.0
+  proto_ref: v0.3.0
   docs_version:
     sh: sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' Cargo.toml | head -n 1
   publish_crates:
@@ -31,9 +31,8 @@ tasks:
           proto_repo: '{{.proto_repo}}'
           proto_ref: '{{.proto_ref}}'
           MAPPINGS: |
-            solti/task crates/solti-api/proto/solti/task
-            solti/agent crates/solti-discover/proto/solti/agent
-            solti/discover crates/solti-discover/proto/solti/discover
+            solti/task crates/solti-control/proto/solti/task
+            solti/agent crates/solti-control/proto/solti/agent
 
   ci/fmt:
     desc: Run 'cargo fmt --check'.

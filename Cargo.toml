@@ -3,6 +3,7 @@ members = [
     "crates/solti",
     "crates/solti-api",
     "crates/solti-chain",
+    "crates/solti-control",
     "crates/solti-core",
     "crates/solti-cron",
     "crates/solti-discover",
@@ -96,6 +97,7 @@ sha2                = "0.11.0"
 solti               = { path = "crates/solti",            version = "0.0.9", default-features = false }
 solti-api           = { path = "crates/solti-api",        version = "0.0.9", default-features = false }
 solti-chain         = { path = "crates/solti-chain",      version = "0.0.9", default-features = false }
+solti-control       = { path = "crates/solti-control",    version = "0.0.9", default-features = false }
 solti-core          = { path = "crates/solti-core",       version = "0.0.9", default-features = false }
 solti-cron          = { path = "crates/solti-cron",       version = "0.0.9", default-features = false }
 solti-discover      = { path = "crates/solti-discover",   version = "0.0.9", default-features = false }
@@ -117,6 +119,7 @@ tokio-util          = { version = "0.7.19", features = ["rt"] }
 tonic               = "0.14.6"
 tonic-prost         = "0.14.6"
 tonic-prost-build   = "0.14.6"
+tonic-types         = "0.14.9"
 tower               = "0.5.3"
 tower-http          = "0.7.0"
 tracing             = "0.1.44"

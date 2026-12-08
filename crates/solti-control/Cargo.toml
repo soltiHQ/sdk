@@ -1,0 +1,46 @@
+[package]
+name = "solti-control"
+
+description   = "Agent-side pull client of the Podium control plane for the Solti SDK."
+keywords      = ["agent", "control-plane", "grpc", "pull", "tasks"]
+categories    = ["network-programming", "asynchronous"]
+documentation = "https://docs.rs/solti-control"
+readme        = "README.md"
+
+rust-version.workspace = true
+repository.workspace   = true
+homepage.workspace     = true
+version.workspace      = true
+edition.workspace      = true
+license.workspace      = true
+
+include = [
+    "proto/**/*.proto",
+    "src/**/*.rs",
+    "LICENSE",
+    "README.md",
+    "build.rs",
+]
+
+[features]
+default = []
+tls     = ["dep:solti-tls", "tonic/tls-native-roots", "tonic/tls-ring"]
+
+[dependencies]
+solti-core  = { workspace = true }
+solti-model = { workspace = true }
+solti-tls   = { workspace = true, optional = true }
+
+prost       = { workspace = true }
+thiserror   = { workspace = true }
+tonic       = { workspace = true }
+tonic-prost = { workspace = true }
+tonic-types = { workspace = true }
+
+[build-dependencies]
+protoc-bin-vendored = { workspace = true }
+tonic-prost-build   = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
