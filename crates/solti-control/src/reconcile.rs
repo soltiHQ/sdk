@@ -77,6 +77,15 @@ impl Reconciler {
                 continue;
             }
             let id = manifest.name().clone();
+            if let Some(existing) = api.get_task(&id)
+                && store_of(existing.labels()).is_none()
+            {
+                self.fail(
+                    &name,
+                    "an existing task of that name is not managed by Podium".into(),
+                );
+                continue;
+            }
             match api.apply_task(manifest).await {
                 Ok(_) => applied.push((id, task.cancel_epoch)),
                 Err(error) => self.fail(&name, error.to_string()),
@@ -98,9 +107,7 @@ impl Reconciler {
         for task in all_tasks(api) {
             let owner = store_of(task.labels());
             let ours_orphan = owner == Some(store_id) && !in_set.contains(task.name());
-            let foreign = purge_orphans
-                && task.labels().contains_key(MANAGED_BY_LABEL)
-                && owner != Some(store_id);
+            let foreign = purge_orphans && matches!(owner, Some(other) if other != store_id);
             if (ours_orphan || foreign)
                 && let Err(error) = api.delete_task(task.name()).await
             {
@@ -351,5 +358,53 @@ mod tests {
 
         assert!(api.get_task(&id("good")).is_some());
         assert!(!reconciler.failures()["bad"].is_empty());
+    }
+
+    async fn seed_with_label(api: &SupervisorApi, value: Option<&str>, name: &str) {
+        let mut labels = solti_model::Labels::new();
+        if let Some(value) = value {
+            labels.insert(MANAGED_BY_LABEL, value);
+        }
+        let manifest = manifest_from_proto(manifest(None, name, 60_000, false))
+            .unwrap()
+            .with_labels(labels)
+            .unwrap();
+        api.apply_task(manifest).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_tasks_of_foreign_tooling() {
+        let api = supervisor().await;
+        seed_with_label(&api, Some("other-tool"), "t").await;
+
+        Reconciler::new()
+            .apply(&api, "s1", 1, state(vec![], true))
+            .await;
+
+        assert_eq!(names(&api), ["t"]);
+    }
+
+    #[tokio::test]
+    async fn unmanaged_same_name_task_is_not_taken_over() {
+        for value in [None, Some("other-tool")] {
+            let api = supervisor().await;
+            seed_with_label(&api, value, "a").await;
+            let mut reconciler = Reconciler::new();
+
+            reconciler
+                .apply(
+                    &api,
+                    "s1",
+                    1,
+                    state(vec![desired("s1", "a", 99_000, false, 0)], false),
+                )
+                .await;
+
+            assert!(!reconciler.failures()["a"].is_empty());
+            let task = api.get_task(&id("a")).unwrap();
+            assert_eq!(task.metadata().generation(), 1);
+            assert_eq!(task.labels().get(MANAGED_BY_LABEL), value);
+            assert_eq!(task.spec().timeout().as_millis(), 60_000);
+        }
     }
 }
