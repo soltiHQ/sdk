@@ -46,7 +46,6 @@ pub fn store_of(labels: &Labels) -> Option<&str> {
 ///
 /// Build this value through [`Self::builder`].
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct ControlConfig {
     pub(crate) agent_id: AgentId,
     pub(crate) name: String,

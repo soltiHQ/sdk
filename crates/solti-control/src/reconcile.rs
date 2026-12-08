@@ -13,7 +13,6 @@ use crate::convert::manifest_from_proto;
 use crate::proto::agent::DesiredState;
 
 /// Outcome of one reconciliation pass.
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 pub(crate) struct Applied {
     pub store_id: String,
     pub revision: u64,
@@ -21,13 +20,11 @@ pub(crate) struct Applied {
 }
 
 /// Applies desired state and remembers cancel epochs between passes.
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 pub(crate) struct Reconciler {
     cancel_epochs: HashMap<TaskId, u64>,
     failures: BTreeMap<String, String>,
 }
 
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 impl Reconciler {
     pub(crate) fn new() -> Self {
         Self {

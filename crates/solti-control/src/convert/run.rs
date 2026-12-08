@@ -15,7 +15,6 @@ use crate::proto::task as proto_task;
 ///
 /// Returns [`ControlError::InvalidManifest`] for an Embedded run or an
 /// unsupported phase or timestamp.
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 pub(crate) fn run_to_proto(run: TaskRun) -> Result<proto_task::TaskRunInfo, ControlError> {
     let workload = run.workload();
     if workload.api_version() == EMBEDDED_WORKLOAD_API_VERSION

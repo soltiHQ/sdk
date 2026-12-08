@@ -15,7 +15,6 @@ use crate::proto::task as proto_task;
 /// ## Errors
 ///
 /// Returns [`ControlError::InvalidManifest`] for an unsupported event or timestamp.
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 pub(crate) fn output_to_record(
     task: &TaskId,
     uid: &Uid,

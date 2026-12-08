@@ -17,7 +17,6 @@ use crate::proto::agent::{OrphanTask, ReportRequest, RunReport, TaskReport};
 use crate::reconcile::Applied;
 
 /// Default capacity of the finished-run queue.
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 pub(crate) const MAX_RUNS: usize = 1_000;
 
 enum Change {
@@ -34,10 +33,10 @@ struct ReportState {
     reported_failures: BTreeMap<String, String>,
     last_full: Option<Instant>,
     need_full: bool,
+    need_report: bool,
 }
 
 /// What one [`ReportBuffer::build`] took out of the buffer.
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 pub(crate) struct Pending {
     changed: BTreeMap<TaskId, Change>,
     runs: Vec<RunEntry>,
@@ -46,7 +45,6 @@ pub(crate) struct Pending {
 }
 
 /// Buffer of task changes waiting to be reported.
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 pub(crate) struct ReportBuffer {
     max_runs: usize,
     state: Mutex<ReportState>,
@@ -99,7 +97,6 @@ impl TaskStateSink for ReportBuffer {
     }
 }
 
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 impl ReportBuffer {
     pub(crate) fn new(max_runs: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -111,12 +108,19 @@ impl ReportBuffer {
                 reported_failures: BTreeMap::new(),
                 last_full: None,
                 need_full: true,
+                need_report: false,
             }),
         })
     }
 
     pub(crate) fn mark_full(&self) {
         self.lock().need_full = true;
+    }
+
+    /// Makes the next [`Self::build`] report the applied revision even when no
+    /// task changed.
+    pub(crate) fn mark_changed(&self) {
+        self.lock().need_report = true;
     }
 
     pub(crate) fn build(
@@ -127,7 +131,7 @@ impl ReportBuffer {
         now: Instant,
         full_every: Duration,
     ) -> Option<(ReportRequest, Pending)> {
-        let pending = {
+        let (pending, revision) = {
             let mut state = self.lock();
             let full = state.need_full
                 || state
@@ -139,12 +143,13 @@ impl ReportBuffer {
                 state.reported_failures.clear();
             }
             state.need_full = false;
-            Pending {
+            let pending = Pending {
                 changed: std::mem::take(&mut state.changed),
                 runs: state.runs.drain(..).collect(),
                 failures: report_failures.then(|| failures.clone()),
                 full_at: full.then_some(now),
-            }
+            };
+            (pending, std::mem::take(&mut state.need_report))
         };
 
         let store = applied.store_id.as_str();
@@ -209,7 +214,7 @@ impl ReportBuffer {
             .collect();
 
         let full = pending.full_at.is_some();
-        if !full && tasks.is_empty() && runs.is_empty() {
+        if !full && !revision && tasks.is_empty() && runs.is_empty() {
             return None;
         }
         let request = ReportRequest {
@@ -562,6 +567,28 @@ mod tests {
         assert!(request.full);
         buffer.sent(pending);
         assert!(build(&buffer, &api, now + FULL_EVERY + Duration::from_secs(1)).is_none());
+    }
+
+    #[tokio::test]
+    async fn applied_revision_is_reported_without_changes() {
+        let api = supervisor().await;
+        let now = Instant::now();
+        let buffer = primed(&api, now);
+        assert!(build(&buffer, &api, now).is_none());
+
+        buffer.mark_changed();
+        let (request, pending) = build(&buffer, &api, now).unwrap();
+        assert!(!request.full);
+        assert!(request.tasks.is_empty());
+        assert_eq!(request.applied_revision, 7);
+        buffer.sent(pending);
+        assert!(build(&buffer, &api, now).is_none());
+
+        buffer.mark_changed();
+        let (_, pending) = build(&buffer, &api, now).unwrap();
+        buffer.failed(pending);
+        let (request, _) = build(&buffer, &api, now).unwrap();
+        assert!(request.full);
     }
 
     #[tokio::test]

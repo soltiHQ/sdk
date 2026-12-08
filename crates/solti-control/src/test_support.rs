@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use solti_core::SupervisorApi;
-use solti_model::{Task, TaskId, TaskPhase, TaskQuery, WorkloadDecl};
+use solti_core::{SupervisorApi, TaskOutputSinkHandle, TaskStateSinkHandle};
+use solti_model::{AgentCapabilities, Task, TaskId, TaskPhase, TaskQuery, WorkloadDecl};
 use solti_runner::{BuildContext, RunId, Runner, RunnerError, RunnerRouter};
 use taskvisor::{TaskContext, TaskError, TaskFn, TaskRef};
 
@@ -29,41 +29,80 @@ impl Runner for ExampleRunner {
         &self,
         task: &Task,
         _run_id: &RunId,
-        _context: &BuildContext,
+        context: &BuildContext,
         _cancellation: &solti_runner::BuildCancellation,
         _scope: &mut solti_runner::BuildScope,
     ) -> Result<TaskRef, RunnerError> {
-        let wait = match task.spec().workload() {
-            solti_model::TaskWorkload::Routed(workload) => workload
-                .body()
-                .get("wait")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
-            _ => false,
+        let body = match task.spec().workload() {
+            solti_model::TaskWorkload::Routed(workload) => Some(workload.body()),
+            _ => None,
         };
-        Ok(TaskFn::arc(move |ctx: TaskContext| async move {
-            if wait {
-                ctx.cancelled().await;
+        let wait = body
+            .and_then(|body| body.get("wait"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let echo = body
+            .and_then(|body| body.get("echo"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let publisher = context.output_publisher().clone();
+        let name = task.name().clone();
+        let generation = task.metadata().generation();
+        Ok(TaskFn::arc(move |ctx: TaskContext| {
+            let echo = echo.clone();
+            let publisher = publisher.clone();
+            let name = name.clone();
+            async move {
+                if let Some(line) = echo
+                    && let Some(sink) =
+                        solti_runner::request_output_sink(&publisher, &name, generation, 1)
+                {
+                    sink.stdout_line_bytes(line.as_bytes());
+                }
+                if wait {
+                    ctx.cancelled().await;
+                }
+                Ok::<(), TaskError>(())
             }
-            Ok::<(), TaskError>(())
         }))
     }
 }
 
-pub(crate) async fn supervisor() -> SupervisorApi {
-    start(None).await
-}
-
-pub(crate) async fn supervisor_with_sink(sink: solti_core::TaskStateSinkHandle) -> SupervisorApi {
-    start(Some(sink)).await
-}
-
-async fn start(sink: Option<solti_core::TaskStateSinkHandle>) -> SupervisorApi {
+fn router() -> RunnerRouter {
     let mut router = RunnerRouter::new();
     router.register(Arc::new(ExampleRunner)).unwrap();
-    let mut builder = SupervisorApi::builder(router);
-    if let Some(sink) = sink {
+    router
+}
+
+pub(crate) fn capabilities() -> AgentCapabilities {
+    router().capabilities()
+}
+
+pub(crate) async fn supervisor() -> SupervisorApi {
+    start(None, None).await
+}
+
+pub(crate) async fn supervisor_with_sink(sink: TaskStateSinkHandle) -> SupervisorApi {
+    start(Some(sink), None).await
+}
+
+pub(crate) async fn supervisor_with_sinks(
+    state: TaskStateSinkHandle,
+    output: TaskOutputSinkHandle,
+) -> SupervisorApi {
+    start(Some(state), Some(output)).await
+}
+
+async fn start(
+    state: Option<TaskStateSinkHandle>,
+    output: Option<TaskOutputSinkHandle>,
+) -> SupervisorApi {
+    let mut builder = SupervisorApi::builder(router());
+    if let Some(sink) = state {
         builder = builder.with_state_sink(sink);
+    }
+    if let Some(sink) = output {
+        builder = builder.with_output_sink(sink);
     }
     builder.start().await.expect("SupervisorApiBuilder::start")
 }
@@ -84,6 +123,22 @@ pub(crate) fn manifest_of_kind(
     wait: bool,
     kind: &str,
 ) -> proto_task::TaskManifest {
+    manifest_with_body(
+        store_label,
+        name,
+        timeout_ms,
+        kind,
+        serde_json::json!({ "wait": wait }),
+    )
+}
+
+pub(crate) fn manifest_with_body(
+    store_label: Option<&str>,
+    name: &str,
+    timeout_ms: u64,
+    kind: &str,
+    body: serde_json::Value,
+) -> proto_task::TaskManifest {
     let labels = store_label
         .map(|store| [(crate::MANAGED_BY_LABEL.to_owned(), managed_by_value(store))].into())
         .unwrap_or_default();
@@ -103,7 +158,7 @@ pub(crate) fn manifest_of_kind(
                 spec: Some(proto_task::task_workload::Spec::Extension(
                     proto_task::ExtensionTask {
                         spec: Some(proto_task::RawExtension {
-                            raw: serde_json::to_vec(&serde_json::json!({ "wait": wait })).unwrap(),
+                            raw: serde_json::to_vec(&body).unwrap(),
                         }),
                     },
                 )),
@@ -159,13 +214,16 @@ pub(crate) async fn wait_for_phase(api: &SupervisorApi, name: &str, phase: TaskP
 }
 
 pub(crate) fn names(api: &SupervisorApi) -> Vec<String> {
-    let mut names: Vec<String> = api
-        .query_tasks(&TaskQuery::new().with_limit(1000))
-        .unwrap()
-        .items
-        .iter()
-        .map(|task| task.name().to_string())
-        .collect();
+    let mut names = Vec::new();
+    let mut query = TaskQuery::new().with_limit(1000);
+    loop {
+        let page = api.query_tasks(&query).unwrap();
+        names.extend(page.items.iter().map(|task| task.name().to_string()));
+        match page.continuation {
+            Some(continuation) => query = query.with_continuation(continuation),
+            None => break,
+        }
+    }
     names.sort();
     names
 }

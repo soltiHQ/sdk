@@ -33,18 +33,18 @@ solti-tls   = { workspace = true, optional = true }
 
 prost       = { workspace = true }
 serde_json  = { workspace = true }
+taskvisor   = { workspace = true }
 thiserror   = { workspace = true }
 tonic       = { workspace = true }
 tonic-prost = { workspace = true }
-tokio       = { workspace = true, features = ["sync"] }
+tokio       = { workspace = true, features = ["macros", "sync", "time"] }
 tonic-types = { workspace = true }
 tracing     = { workspace = true }
 
 [dev-dependencies]
 solti-chain  = { workspace = true }
 solti-runner = { workspace = true }
-taskvisor    = { workspace = true }
-tokio        = { workspace = true, features = ["macros", "rt", "time"] }
+tokio        = { workspace = true, features = ["macros", "net", "rt", "time"] }
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }

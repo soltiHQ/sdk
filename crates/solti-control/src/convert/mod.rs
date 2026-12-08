@@ -27,9 +27,6 @@ mod task;
 mod time;
 mod workload;
 
-#[allow(unused_imports, reason = "consumed by the sync loop in a later task")]
 pub(crate) use output::output_to_record;
-#[allow(unused_imports, reason = "consumed by the sync loop in a later task")]
 pub(crate) use run::run_to_proto;
-#[allow(unused_imports, reason = "consumed by the sync loop in a later task")]
 pub(crate) use task::{manifest_from_proto, status_to_proto};

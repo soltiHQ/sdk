@@ -17,7 +17,6 @@ use crate::proto::task as proto_task;
 /// ## Errors
 ///
 /// Returns [`ControlError::InvalidManifest`] when the GVK, metadata or spec is invalid.
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 pub(crate) fn manifest_from_proto(
     manifest: proto_task::TaskManifest,
 ) -> Result<TaskManifest, ControlError> {
@@ -58,7 +57,6 @@ pub(crate) fn manifest_from_proto(
 ///
 /// Returns [`ControlError::InvalidManifest`] when a phase, condition status or
 /// timestamp has no v1 wire representation.
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 pub(crate) fn status_to_proto(status: &TaskStatus) -> Result<proto_task::TaskStatus, ControlError> {
     Ok(proto_task::TaskStatus {
         observed_generation: status.observed_generation(),

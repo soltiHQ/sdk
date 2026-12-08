@@ -27,19 +27,25 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod client;
 mod config;
+mod control;
 mod convert;
 mod error;
 mod logs;
 mod reconcile;
 mod report;
+mod schemas;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod tests;
 mod uptime;
 
 pub use config::{
     ControlConfig, ControlConfigBuilder, MANAGED_BY_LABEL, POLL_WAIT_MS, managed_by_value, store_of,
 };
+pub use control::Control;
 pub use error::ControlError;
 pub use uptime::{MonotonicUptime, UptimeSource};
 

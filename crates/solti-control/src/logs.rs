@@ -3,14 +3,20 @@
 //! [`LogBuffer`] receives task output from the core output sink and hands out
 //! bounded batches of `LogRecord` for `UploadLogs`.
 //! The sink side only takes short locks and never awaits.
+//!
+//! Output is kept for task incarnations the state sink tracks as managed.
+//! The two core sinks run on separate workers, so the first output of a new
+//! task can arrive before its `TaskChanged`; such an incarnation is decided
+//! once from the supervisor's task state.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use solti_core::{TaskOutputEvent, TaskOutputSink};
+use solti_core::{TaskOutputEvent, TaskOutputSink, TaskState};
 use solti_model::{OutputEvent, TaskId, Uid};
 use tokio::sync::Notify;
 
+use crate::config::store_of;
 use crate::convert::output_to_record;
 use crate::proto::agent::{LogRecord, log_record::Kind};
 use crate::proto::task::Lagged;
@@ -30,14 +36,15 @@ struct LogState {
     bytes: usize,
     lost: BTreeMap<Key, (u64, u64)>,
     managed: HashSet<Key>,
+    unmanaged: HashSet<Key>,
 }
 
 /// Bounded buffer of task output waiting for upload.
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 pub(crate) struct LogBuffer {
     capacity: usize,
     state: Mutex<LogState>,
     notify: Notify,
+    tasks: OnceLock<TaskState>,
 }
 
 fn key(task: &TaskId, uid: &Uid) -> Key {
@@ -87,7 +94,6 @@ impl TaskOutputSink for LogBuffer {
     }
 }
 
-#[allow(dead_code, reason = "consumed by the sync loop in a later task")]
 impl LogBuffer {
     pub(crate) fn new(capacity_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -97,14 +103,22 @@ impl LogBuffer {
                 bytes: 0,
                 lost: BTreeMap::new(),
                 managed: HashSet::new(),
+                unmanaged: HashSet::new(),
             }),
             notify: Notify::new(),
+            tasks: OnceLock::new(),
         })
+    }
+
+    /// Decides incarnations the state sink has not tracked yet from `tasks`.
+    pub(crate) fn resolve_with(&self, tasks: TaskState) {
+        let _ = self.tasks.set(tasks);
     }
 
     pub(crate) fn track(&self, task: &TaskId, uid: &Uid, managed: bool) {
         let key = key(task, uid);
         let mut state = self.lock();
+        state.unmanaged.remove(&key);
         if managed {
             state.managed.insert(key);
         } else {
@@ -194,8 +208,36 @@ impl LogBuffer {
         }
     }
 
+    /// Whether the output of this incarnation is kept.
+    ///
+    /// An incarnation the state sink has not tracked is looked up in the task
+    /// state; a refusal is remembered until the state sink tracks it.
+    fn accepts(&self, task: &TaskId, uid: &Uid) -> bool {
+        let key = key(task, uid);
+        let mut state = self.lock();
+        if state.managed.contains(&key) {
+            return true;
+        }
+        if state.unmanaged.contains(&key) {
+            return false;
+        }
+        let Some(current) = self.tasks.get().and_then(|tasks| tasks.get(task)) else {
+            return false;
+        };
+        if current.uid() != uid {
+            return false;
+        }
+        let managed = store_of(current.labels()).is_some();
+        if managed {
+            state.managed.insert(key);
+        } else {
+            state.unmanaged.insert(key);
+        }
+        managed
+    }
+
     fn push(&self, task: &TaskId, uid: &Uid, event: OutputEvent) {
-        if !self.lock().managed.contains(&key(task, uid)) {
+        if !self.accepts(task, uid) {
             return;
         }
         let record = match output_to_record(task, uid, event) {
@@ -534,5 +576,34 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), buffer.wait_for(250))
             .await
             .expect("already satisfied");
+    }
+
+    #[tokio::test]
+    async fn output_before_tracking_is_decided_from_task_state() {
+        use crate::convert::manifest_from_proto;
+        use crate::test_support::{manifest, supervisor};
+
+        let api = supervisor().await;
+        let apply = |store, name| {
+            let manifest = manifest_from_proto(manifest(store, name, 60_000, true)).unwrap();
+            api.apply_task(manifest)
+        };
+        let ours = apply(Some("s1"), "a").await.unwrap();
+        let plain = apply(None, "b").await.unwrap();
+        let buffer = LogBuffer::new(10_000);
+        buffer.push(ours.name(), ours.uid(), chunk(0, 100));
+        assert!(buffer.take(usize::MAX).is_empty(), "nothing to decide with");
+
+        buffer.resolve_with(api.state());
+        buffer.push(ours.name(), ours.uid(), chunk(1, 100));
+        buffer.push(plain.name(), plain.uid(), chunk(1, 100));
+        buffer.push(ours.name(), &Uid::new("old").unwrap(), chunk(1, 100));
+        buffer.push(&id("gone"), &uid(), chunk(1, 100));
+        buffer.push(ours.name(), ours.uid(), chunk(2, 100));
+        assert_eq!(
+            tags(&buffer.take(usize::MAX)),
+            [format!("a/{}#1", ours.uid()), format!("a/{}#2", ours.uid())]
+        );
+        api.shutdown().await.unwrap();
     }
 }
