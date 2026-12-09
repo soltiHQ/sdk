@@ -1,7 +1,7 @@
 # solti-prometheus
 
 `solti-prometheus` is the metrics backend for the Solti SDK.
-Other crates (`solti-runner`, `solti-api`, `solti-discover`, `solti-core`) define metrics traits;
+Other crates (`solti-runner`, `solti-core`) define metrics traits;
 this crate implements them against one shared Prometheus `Registry` and can expose it over `/metrics`.
 
 ## Quick start
@@ -42,8 +42,6 @@ Enable one feature per adapter you use; the source crate then calls it during no
 | `register_build_info`                    | Registry and constant labels               | `solti_build_info` gauge                                |
 | `PrometheusRunnerMetrics::new`           | Registry                                   | `solti_runner_*` collector                              |
 | `PrometheusTaskvisorSubscriber::new`     | Registry                                   | Taskvisor subscriber and `solti_taskvisor_*` collectors |
-| `PrometheusApiMetrics::new`              | Registry                                   | `solti_api_*` collector                                 |
-| `PrometheusDiscoverMetrics::new`         | Registry                                   | `solti_discover_*` collector                            |
 | `PrometheusCoreStateCollector::new`      | `TaskState`                                | Pull-based `solti_core_tasks_by_phase` collector        |
 | `register_process_collector`             | Registry                                   | Standard `process_*` collectors on Linux                |
 | `server` / `server_with_config`          | Shared registry, address, revision, limits | `TaskManifest` and embedded `TaskRef`                   |
@@ -60,8 +58,6 @@ best-effort.
 
 | Feature                 | Public integration                         |
 |-------------------------|--------------------------------------------|
-| `api`                   | `PrometheusApiMetrics`                     |
-| `discover`              | `PrometheusDiscoverMetrics`                |
 | `process`               | `register_process_collector`               |
 | `runner`                | `PrometheusRunnerMetrics`                  |
 | `server`                | supervised `/metrics` task                 |
@@ -83,8 +79,6 @@ prometheus::Registry
   ├─ solti_runner_*
   ├─ solti_taskvisor_*
   ├─ solti_taskvisor_controller_*
-  ├─ solti_api_*
-  ├─ solti_discover_*
   ├─ solti_core_tasks_by_phase
   └─ process_*
           └─ GET /metrics
@@ -92,44 +86,6 @@ prometheus::Registry
 
 Each adapter registers its collectors as one group.
 A name conflict rejects the complete group without leaving part of it in the registry.
-
-## API and discovery adapters
-
-The adapters implement the source-crate metrics traits.
-The source crates call them during normal request and discovery handling.
-
-```rust
-use solti_api::{ApiMetricsBackend, Transport};
-use solti_discover::{DiscoverFailReason, DiscoverMetricsBackend};
-use solti_prometheus::{Error, PrometheusApiMetrics, PrometheusDiscoverMetrics, Registry};
-
-fn main() -> Result<(), Error> {
-    let registry = Registry::new();
-    let api = PrometheusApiMetrics::new(&registry)?;
-    let discover = PrometheusDiscoverMetrics::new(&registry)?;
-
-    api.record_in_flight_delta(Transport::Http, 1);
-    api.record_request(
-        Transport::Http,
-        "GET",
-        "/apis/solti.io/v1/tasks/{name}",
-        200,
-        12,
-    );
-    api.record_in_flight_delta(Transport::Http, -1);
-
-    discover.record_attempt();
-    discover.record_success(25);
-    discover.record_failure(50, DiscoverFailReason::Timeout);
-    discover.record_hold(10);
-
-    Ok(())
-}
-```
-
-HTTP paths come from matched route templates.
-gRPC paths use the full service method path.
-Diagnostic text is not used as a metric label.
 
 ## Core state
 
@@ -226,7 +182,6 @@ application registry.
 ### Internal examples
 
 These examples stay inside the `solti-prometheus` responsibility.
-Feature examples use source-crate traits because those traits form the public adapter contracts.
 The server example stops at the returned manifest and `TaskRef`; it does not start a supervisor.
 Each example starts with a text flow diagram, then explains its inputs, observations, and result.
 
@@ -239,13 +194,11 @@ cargo run -p solti-prometheus --example shared_registry
 | Example                                           | Features              | What it shows                                                     |
 |---------------------------------------------------|-----------------------|-------------------------------------------------------------------|
 | [shared_registry.rs](examples/shared_registry.rs) | default               | Build information, gathering, encoding, and registration errors.  |
-| [adapter_metrics.rs](examples/adapter_metrics.rs) | `api,discover,runner` | Several Solti metrics contracts sharing one registry.             |
 | [metrics_server.rs](examples/metrics_server.rs)   | `server`              | Embedded manifest, `TaskRef`, revision, and the runtime boundary. |
 
 Run the feature examples explicitly:
 
 ```bash
-cargo run -p solti-prometheus --example adapter_metrics --features api,discover,runner
 cargo run -p solti-prometheus --example metrics_server --features server
 ```
 
@@ -266,8 +219,7 @@ They combine component crates and own the complete binary lifecycle.
 - Build-info labels are constant and the gauge value is `1`.
 - Custom runner names become `runner` label values; the application controls their cardinality.
 - The default Taskvisor subscriber queue capacity is `2048` and can be overridden.
-- API, discovery, and Taskvisor millisecond durations are exported in seconds.
-- Discovery hold duration is already supplied in seconds.
+- Taskvisor millisecond durations are exported in seconds.
 - Taskvisor labels come from typed event fields.
 - Process metrics are registered on Linux.
 

@@ -125,7 +125,7 @@ Read [cancellation and shutdown](cancellation-and-shutdown.md).
 - [Task resources](task-resources.md): choose identities, workloads, labels, and guards.
 - [Subprocesses](subprocesses.md): register a real execution backend and retain its cleanup handle.
 - [Custom runners](routing-and-custom-runners.md): route an application-owned workload kind.
-- [Build an agent](building-an-agent.md): add an API, discovery, logging, or metrics without losing ownership boundaries.
+- [Build an agent](building-an-agent.md): connect to Podium, add logging or metrics without losing ownership boundaries.
 - [Existing Embedded lifecycle example](../crates/solti-core/examples/embedded_lifecycle.rs): replace a generation and inspect retained runs.
 
 Source: [core submission and watch API](../crates/solti-core/src/supervisor/mod.rs),

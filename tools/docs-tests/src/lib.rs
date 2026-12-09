@@ -32,8 +32,7 @@ markdown_doctest!(
     CancellationGuide,
     "../../../docs/cancellation-and-shutdown.md"
 );
-markdown_doctest!(ServingApiGuide, "../../../docs/serving-api.md");
-markdown_doctest!(DiscoveryGuide, "../../../docs/discovery.md");
+markdown_doctest!(ControlPlaneGuide, "../../../docs/control-plane.md");
 markdown_doctest!(TlsGuide, "../../../docs/tls-and-authentication.md");
 markdown_doctest!(ConfigurationGuide, "../../../docs/configuration.md");
 markdown_doctest!(ObservabilityGuide, "../../../docs/observability.md");

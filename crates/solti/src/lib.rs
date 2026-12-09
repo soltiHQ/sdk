@@ -29,9 +29,8 @@
 //!          ├── chain ─────────────► solti-chain + runner
 //!          ├── cron ──────────────► solti-cron + taskvisor
 //!          ├── core ──────────────► solti-core + runner + taskvisor/controller
+//!          ├── control ───────────► solti-control + core
 //!          ├── exec-* ────────────► solti-exec integrations
-//!          ├── api-* ─────────────► solti-api transports and adapters
-//!          ├── discover-* ────────► solti-discover transports
 //!          ├── observe-* ─────────► solti-observe integrations
 //!          ├── prometheus-* ──────► solti-prometheus integrations
 //!          └── tls ───────────────► solti-tls
@@ -55,15 +54,8 @@
 //! | Container engine boundary    | `exec-container`        |
 //! | Native containerd 2.x        | `exec-containerd`       |
 //! | Seccomp host process filter  | `exec-seccomp`          |
-//! | HTTP task API                | `api-http`              |
-//! | gRPC task API                | `api-grpc`              |
-//! | Core API adapter             | `api-core-adapter`      |
-//! | gRPC server TLS              | `api-grpc-tls`          |
-//! | HTTP discovery               | `discover-http`         |
-//! | gRPC discovery               | `discover-grpc`         |
-//! | HTTP discovery with TLS      | `discover-http-tls`     |
-//! | gRPC discovery with TLS      | `discover-grpc-tls`     |
-//! | TLS extension for discovery  | `discover-tls`          |
+//! | Podium control-plane client  | `control`               |
+//! | Control client over HTTPS    | `control-tls`           |
 //! | Logging integrations         | `observe-*`             |
 //! | Prometheus integrations      | `prometheus-*`          |
 //! | Shared TLS types             | `tls`                   |
@@ -74,14 +66,10 @@
 //! `exec-container` exposes the engine-neutral container runner.
 //! `exec-containerd` adds the native containerd 2.x adapter.
 //!
-//! `api-http` and `api-grpc` expose transports.
-//! They do not enable `solti-core`.
-//! Add `api-core-adapter` when the API delegates to `core::SupervisorApi`.
-//!
-//! `discover-http` and `discover-grpc` select the outbound discovery transport.
-//! Add `discover-http-tls` or `discover-grpc-tls` when that transport needs custom TLS support.
-//! `discover-tls` remains available as a transport-neutral extension feature.
-//! Discovery features do not select the task API exposed by the agent.
+//! `control` exposes the pull client of the Podium control plane and enables `core`.
+//! Add `control-tls` for any `https://` endpoint, with platform or custom TLS roots;
+//! `control` alone connects to plaintext `http://` endpoints only.
+//! The agent opens every connection and listens on no control port.
 //!
 //! `model` exposes runtime model types without JSON Schema dependencies.
 //! Add `model-schema` when the application generates model schemas or derives a workload type
@@ -95,11 +83,10 @@
 //!
 //! | Namespace      | Component crate       |
 //! |----------------|-----------------------|
-//! | `api`          | `solti-api`           |
 //! | `chain`        | `solti-chain`         |
+//! | `control`      | `solti-control`       |
 //! | `cron`         | `solti-cron`          |
 //! | `core`         | `solti-core`          |
-//! | `discover`     | `solti-discover`      |
 //! | `exec`         | `solti-exec`          |
 //! | `model`        | `solti-model`         |
 //! | `observe`      | `solti-observe`       |
@@ -118,8 +105,7 @@
 //! ```toml
 //! [dependencies]
 //! solti = { version = "0.0", features = [
-//!     "api-core-adapter",
-//!     "api-http",
+//!     "control",
 //!     "exec-subprocess",
 //! ] }
 //! ```
@@ -155,15 +141,15 @@
 #[doc = include_str!("../README.md")]
 struct FacadeReadmeDoctests;
 
-/// Task API types from `solti-api`.
-#[cfg(feature = "api")]
-#[cfg_attr(docsrs, doc(cfg(feature = "api")))]
-pub use solti_api as api;
-
 /// Conditional composite workloads from `solti-chain`.
 #[cfg(feature = "chain")]
 #[cfg_attr(docsrs, doc(cfg(feature = "chain")))]
 pub use solti_chain as chain;
+
+/// Podium control-plane client from `solti-control`.
+#[cfg(feature = "control")]
+#[cfg_attr(docsrs, doc(cfg(feature = "control")))]
+pub use solti_control as control;
 
 /// Calendar schedules and supervised recurring tasks from `solti-cron`.
 #[cfg(feature = "cron")]
@@ -174,11 +160,6 @@ pub use solti_cron as cron;
 #[cfg(feature = "core")]
 #[cfg_attr(docsrs, doc(cfg(feature = "core")))]
 pub use solti_core as core;
-
-/// Agent discovery types from `solti-discover`.
-#[cfg(feature = "discover")]
-#[cfg_attr(docsrs, doc(cfg(feature = "discover")))]
-pub use solti_discover as discover;
 
 /// Execution integrations from `solti-exec`.
 #[cfg(feature = "exec")]

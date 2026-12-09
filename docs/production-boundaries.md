@@ -78,20 +78,20 @@ and [observability](observability.md).
 
 ## Establish network access policy explicitly
 
-The Task API's authentication and authorization hooks are opt-in. TLS/mTLS
-protects connections and supplies a certificate identity when configured; it
-does not select an application's authorization decisions.
+The control client opens every connection and authenticates with a bearer
+token only. A token requires HTTPS unless the application explicitly allows
+plaintext for a controlled loopback or development endpoint. TLS protects the
+connection to Podium; it does not decide which tasks Podium may deploy.
 
-The built-in authorization boundary is operation-level. It is not automatic
-tenant partitioning or per-item filtering inside a returned list or stream.
-Stream access is evaluated at establishment, not continuously reauthorized.
+The agent listens on no control port. Podium's desired set is applied to every
+task labeled by its store, so its access control decides what runs on the host.
 The Prometheus exporter has its own plaintext endpoint without built-in
-authentication. An outbound discovery token does not secure the inbound API.
+authentication.
 
-Choose listener exposure, trusted peers, credential distribution/rotation,
-proxy or network controls, and handler-level isolation for the application.
-See [Task API](serving-api.md), [TLS and authentication](tls-and-authentication.md),
-and [discovery](discovery.md).
+Choose trusted peers, credential distribution and rotation, proxy or network
+controls, and backend isolation for the application.
+See [Connect an agent to Podium](control-plane.md) and
+[TLS and authentication](tls-and-authentication.md).
 
 ## Verify the backend's actual authority
 

@@ -256,7 +256,7 @@ The runner that checks a body is the runner that would build it.
 With two runners for one GVK, the first runner's check decides unless the task's selector picks the second.
 
 Admission refuses with `CoreError::InvalidSpec(ModelError::Invalid(..))`.
-The message is the `ModelError`'s Display, so it starts with `invalid model: `; the Task API sends it as the HTTP 400 or gRPC `InvalidArgument` message.
+The message is the `ModelError`'s Display, so it starts with `invalid model: `.
 A Rust caller of `SupervisorApi` gets the `CoreError` itself, whose Display adds `invalid spec: ` in front, as in `invalid spec: invalid model: no runner matches <apiVersion>/<kind>`.
 
 | Case | Message |
@@ -283,7 +283,7 @@ The agent needs no code for this; read the failure in Podium's rollout and place
 | `solti.io/v1` `Embedded` | `solti-model` | In-process `TaskRef` revision; never routed, never declared, never on the wire |
 
 `Embedded` carries a prebuilt `TaskRef` that the binary supplies through core's embedded-task API.
-It bypasses routing and capabilities, the Task API refuses it as input and the adapter hides it from reads.
+It bypasses routing and capabilities.
 
 There is no `Wasm` type.
 It was a model type and a proto message that never had a runner in this repository, and Podium treats no type specially.

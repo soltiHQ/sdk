@@ -42,8 +42,8 @@ See [task resources](task-resources.md), [management](managing-tasks.md), and
 - The facade's default feature set is empty.
 - `model` does not enable facade JSON Schema support; use `model-schema` when needed.
 - `exec` alone does not select the subprocess or native containerd implementation.
-- HTTP/gRPC API features do not start a server or automatically enable the core adapter.
-- Discovery transport features do not choose the inbound Task API transport.
+- The `control` feature does not start the client; call `Control::start` with the built supervisor.
+- `control` supports plaintext endpoints only; HTTPS needs `control-tls`.
 - Logging, metrics adapters, and maintenance-task features do not connect every producer or submit their tasks.
 
 Start from [installation](installation.md), then follow [agent assembly](building-an-agent.md).
@@ -94,16 +94,16 @@ or unavailable nested workload.
 | Live output | Slow readers and aggregate payload pressure can produce `Lagged`; oversized chunks can be truncated. |
 | Taskvisor subscriber events | Delivery is best-effort; queue size is not an authoritative lifecycle history. |
 | State persistence hook | Ordered callback delivery does not implement a durable database or restart restore. |
-| Output persistence hook | The external copy can be dropped independently of the live stream. |
+| Output persistence hook | The external copy can be dropped independently of the live stream. Copies a full queue drops reach the sink as `Lagged`; a closed or failed dispatcher drops without a marker. |
 
-An API output subscription needs the current Task UID as well as the name.
-Do not reuse a logs URL across resource recreation without resolving that UID.
+An output subscription needs the current Task UID as well as the name.
+Do not reuse a subscription across resource recreation without resolving that UID.
 See [collections](collections-and-watches.md), [output and history](output-and-history.md),
-[Task API](serving-api.md), and [persistence](persistence.md).
+and [persistence](persistence.md).
 
 ## Losing an owner during shutdown
 
-Do not return early from server error handling before attempting owned cleanup.
+Do not return early from run error handling before attempting owned cleanup.
 Core shutdown, backend finalization, server connection drain, and database
 shutdown are separate operations. Preserve their results independently.
 
@@ -112,17 +112,18 @@ on that worker is rejected; making it wait for a different thread performing
 the shutdown can still deadlock. A callback must be able to return for its
 dispatcher to drain.
 
-Stopping HTTP intake does not complete an already-open watch or output stream.
+Stopping new intake of an application-owned server does not complete an already-open watch or output stream.
 Coordinate connection drain with the stream owners and the application's outer
 shutdown policy. See [agent assembly](building-an-agent.md) and
 [cancellation and shutdown](cancellation-and-shutdown.md).
 
-## Conflating transport security, authorization, and discovery
+## Conflating transport security and the control plane
 
-TLS does not choose who may mutate a Task. An authorizer does not automatically
-filter collection items by tenant. Discovery advertises an address but does not
-bind it, validate external reachability, or protect the inbound listener.
+TLS protects the connection to Podium; it does not choose who may deploy tasks.
+A control token proves the agent to Podium, not Podium to the agent.
+The agent listens on no control port. A task labeled by an unrelated Podium
+store is an orphan, kept until Podium sends `purge_orphans`.
 The metrics exporter is a separate endpoint with separate access controls.
 
-See [TLS and authentication](tls-and-authentication.md), [discovery](discovery.md),
+See [TLS and authentication](tls-and-authentication.md), [control plane](control-plane.md),
 and [observability](observability.md).

@@ -21,15 +21,14 @@ Use the [architecture map](architecture.md) to locate a responsibility and the
 | Need | Start here | Main participants |
 |---|---|---|
 | Understand desired state and execute one local task | [Quick start](quick-start.md), [mental model](mental-model.md) | `solti-model`, `solti-core`, Taskvisor |
-| Assemble a service that owns execution and shutdown | [Build an agent](building-an-agent.md) | Application, runner, core, optional API and operations |
+| Assemble a service that owns execution and shutdown | [Build an agent](building-an-agent.md) | Application, runner, core, optional control plane and operations |
 | Run a command or script | [Subprocesses](subprocesses.md) | Model, runner, exec, core |
 | Declare a workload type, supply a custom backend, or route work | [Routing and custom runners](routing-and-custom-runners.md) | Model, runner, application |
-| Upgrade from 0.0.8 | [Migrating from 0.0.8 to 0.0.9](migrating-from-0-0.md) | Model, runner, exec, chain, API |
+| Upgrade from 0.0.9 | [Migrating from 0.0.9 to 0.0.10](migrating-from-0-0.md) | Control, core, Prometheus |
 | Run a native container or configure host controls | [Containers and isolation](containers-and-isolation.md) | Model, exec, external runtime or host |
 | Run work on an IANA timezone calendar | [Calendar scheduling](cron-scheduling.md) | Cron, Taskvisor, optional core |
 | Compose conditional sequential work | [Chains](chains.md) | Chain, runner catalog, execution backends, core |
-| Expose an agent to clients | [Task API](serving-api.md), [TLS and authentication](tls-and-authentication.md) | API, handler or core adapter, application server |
-| Advertise an agent to a control plane | [Discovery](discovery.md) | Discover, model, supervised Embedded work |
+| Connect an agent to Podium | [Control plane](control-plane.md), [TLS and authentication](tls-and-authentication.md) | Control, core, application |
 | Observe, retain, or export operational data | [Observability](observability.md), [persistence hooks](persistence.md) | Core, runner, observe, Prometheus, application sinks |
 
 ## Check the fit
@@ -50,7 +49,7 @@ Read [production boundaries](production-boundaries.md) before deployment.
 flowchart LR
 accTitle: One Task across the SDK
 accDescr: Desired state is committed before reconciliation, runner construction, supervised attempts, and observed results.
-Caller["Rust caller or Task API"] --> Commit["core: desired-state commit"]
+Caller["Rust caller or Podium"] --> Commit["core: desired-state commit"]
 Commit --> Reconcile["core: latest-wins reconciliation"]
 Reconcile --> Build["runner: select and build"]
 Build --> Work["Taskvisor: supervised attempts"]
@@ -78,7 +77,7 @@ delivery contracts. They are not a durable execution log.
 - **Start:** [Overview](index.md), [Quick start](quick-start.md), [Mental model](mental-model.md), [Installation and features](installation.md), [Architecture and ownership](architecture.md).
 - **Build an agent:** [Application assembly](building-an-agent.md), [Routing and custom runners](routing-and-custom-runners.md), [Subprocesses](subprocesses.md), [Containers and isolation](containers-and-isolation.md), [Chains](chains.md).
 - **Manage work:** [Task resources](task-resources.md), [Task management](managing-tasks.md), [Reconciliation](reconciliation.md), [Lifecycle and admission](lifecycle-and-admission.md), [Collections and watches](collections-and-watches.md), [Output and run history](output-and-history.md), [Cancellation and shutdown](cancellation-and-shutdown.md).
-- **Expose and connect:** [Task API](serving-api.md), [Discovery](discovery.md), [TLS and authentication](tls-and-authentication.md).
+- **Expose and connect:** [Control plane](control-plane.md), [TLS and authentication](tls-and-authentication.md).
 - **Operate:** [Configuration](configuration.md), [Observability](observability.md), [Persistence hooks](persistence.md), [Production boundaries](production-boundaries.md), [Common mistakes](common-mistakes.md).
 - **Reference:** [Example catalog](example-catalog.md), [API reference map](api-reference.md).
 

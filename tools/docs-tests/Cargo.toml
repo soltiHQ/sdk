@@ -24,10 +24,9 @@ guides = [
     "dep:serde",
     "dep:serde_json",
     "dep:solti",
-    "dep:solti-api",
     "dep:solti-chain",
+    "dep:solti-control",
     "dep:solti-core",
-    "dep:solti-discover",
     "dep:solti-exec",
     "dep:solti-model",
     "dep:solti-observe",
@@ -46,10 +45,9 @@ schemars = { workspace = true, optional = true }
 serde = { workspace = true, optional = true, features = ["derive"] }
 serde_json = { workspace = true, optional = true }
 solti = { workspace = true, optional = true, features = ["full"] }
-solti-api = { workspace = true, optional = true }
 solti-chain = { workspace = true, optional = true }
+solti-control = { workspace = true, optional = true }
 solti-core = { workspace = true, optional = true }
-solti-discover = { workspace = true, optional = true }
 solti-exec = { workspace = true, optional = true }
 solti-model = { workspace = true, optional = true }
 solti-observe = { workspace = true, optional = true }

@@ -1,6 +1,6 @@
 # solti-tls
 
-`solti-tls` defines TLS and mutual TLS material for Solti transports: `solti-api` builds a server config, `solti-discover` builds a client config.
+`solti-tls` defines TLS and mutual TLS material for Solti transports: `solti-control` builds a client config from it.
 It validates certificates, private keys, and trust roots, then produces a `rustls` configuration or loaded PEM for a transport adapter.
 
 ## Quick start

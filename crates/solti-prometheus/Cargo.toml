@@ -17,8 +17,6 @@ license.workspace      = true
 [features]
 default = []
 
-api                  = ["dep:itoa", "dep:solti-api"]
-discover             = ["dep:solti-discover"]
 process              = ["prometheus/process"]
 runner               = ["dep:solti-runner"]
 server               = [
@@ -34,8 +32,6 @@ taskvisor            = ["dep:taskvisor"]
 taskvisor-controller = ["taskvisor", "taskvisor/controller"]
 
 full = [
-    "api",
-    "discover",
     "process",
     "runner",
     "server",
@@ -44,14 +40,11 @@ full = [
 ]
 
 [dependencies]
-solti-api      = { workspace = true, optional = true }
 solti-core     = { workspace = true, optional = true }
-solti-discover = { workspace = true, optional = true }
 solti-model    = { workspace = true, optional = true }
 solti-runner   = { workspace = true, optional = true }
 
 axum         = { workspace = true, optional = true }
-itoa         = { workspace = true, optional = true }
 prometheus   = { workspace = true }
 taskvisor    = { workspace = true, optional = true }
 tokio        = { workspace = true, optional = true, features = ["net", "rt", "sync", "time"] }
@@ -63,10 +56,6 @@ solti-core = { workspace = true, features = ["test-util"] }
 taskvisor  = { workspace = true, features = ["test-util"] }
 tokio      = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util"] }
 tower      = { workspace = true, features = ["util"] }
-
-[[example]]
-name              = "adapter_metrics"
-required-features = ["api", "discover", "runner"]
 
 [[example]]
 name              = "metrics_server"

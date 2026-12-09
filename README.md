@@ -5,10 +5,10 @@
 [![Minimum Rust 1.90](https://img.shields.io/badge/rust-1.90%2B-orange.svg)](https://rust-lang.org)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache2.0-blue.svg)](./LICENSE)
 
-> Build task-execution agents from Kubernetes-shaped resources, pluggable runners, and optional HTTP or gRPC boundaries.
+> Build task-execution agents from Kubernetes-shaped resources, pluggable runners, and a pull-model Podium client.
 
 Solti is a modular Rust SDK.
-It provides the resource model, routing, reconciliation, execution backends, calendar scheduling, APIs, discovery, TLS, logging, and metrics used by an agent binary.
+It provides the resource model, routing, reconciliation, execution backends, calendar scheduling, the Podium control-plane client, TLS, logging, and metrics used by an agent binary.
 
 Your binary selects the required crates or enables them through the `solti` umbrella crate.
 Your binary still owns configuration, deployment, and the final security boundary.
@@ -20,7 +20,7 @@ Solti uses [Taskvisor](https://github.com/soltiHQ/taskvisor) for supervised atte
 ## Documentation
 
 The [SDK guides](docs/index.md) follow processes across crates: building an
-agent, managing desired work, executing workloads, exposing APIs, and operating
+agent, managing desired work, executing workloads, connecting to Podium, and operating
 the runtime. Each guide identifies the participants, ownership, and guarantees.
 
 Start with the [mental model](docs/mental-model.md), use the
@@ -42,8 +42,7 @@ Solti separates those responsibilities:
 | Desired state      | Asynchronous latest-wins reconciliation                        |
 | Attempt lifecycle  | Taskvisor restart, timeout, cancellation, and admission        |
 | Execution          | Subprocess, native containerd 2.x, or application-owned runner |
-| Public API         | HTTP/JSON or gRPC                                              |
-| Agent registration | Outbound HTTP or gRPC discovery                                |
+| Control plane      | Outbound gRPC pull client of Podium: desired state, reports, logs |
 | Operations         | TLS, logging, Prometheus, and live output                      |
 
 Each layer has a direct crate.
@@ -51,10 +50,10 @@ The umbrella crate only forwards features and namespaces.
 
 ## Check the fit first
 
-Use Solti when a binary needs versioned Task resources, declared workload types, desired-state reconciliation, or a public agent API.
+Use Solti when a binary needs versioned Task resources, declared workload types, desired-state reconciliation, or a pull-model control-plane client.
 
 If the process only needs to supervise ordinary async functions, use [Taskvisor](https://github.com/soltiHQ/taskvisor) directly.
-It has a smaller API and no resource or network layer.
+It has a smaller API and no resource or control-plane layer.
 
 Solti is not a durable job system or a control plane.
 Core state and live output are process-local.
@@ -156,10 +155,8 @@ Higher-level features enable their required lower layers.
 | In-process desired-state runtime   | `core`                                                                  |
 | Subprocess task runtime            | `core`, `exec-subprocess`                                               |
 | Native containerd task runtime     | `core`, `exec-containerd`                                               |
-| HTTP Task API                      | `api-core-adapter`, `api-http`, `exec-subprocess`                       |
-| gRPC Task API                      | `api-core-adapter`, `api-grpc`, `exec-subprocess`                       |
-| gRPC Task API with TLS or mTLS     | `api-core-adapter`, `api-grpc-tls`, `exec-subprocess`                   |
-| HTTP agent with discovery          | `api-core-adapter`, `api-http`, `discover-http`, `exec-subprocess`      |
+| Podium agent over plaintext gRPC   | `control`, `exec-subprocess`                                            |
+| Podium agent over HTTPS            | `control-tls`, `exec-subprocess`                                        |
 | Complete standard integration set  | `full`                                                                  |
 
 `exec-containerd` is a native containerd 2.x adapter.
@@ -171,17 +168,14 @@ The component graph is acyclic.
 Arrows in the diagram point toward the dependency or runtime contract being consumed.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/soltiHQ/.github/main/assets/schema/solti-sdk-components.png" alt="Solti SDK component boundaries: the solti umbrella crate selects optional API, discovery, operations, execution, and runtime crates while core and execution meet through the runner contract above the shared model and Taskvisor" width="968">
+  <img src="https://raw.githubusercontent.com/soltiHQ/.github/main/assets/schema/solti-sdk-components.png" alt="Solti SDK component boundaries: the solti umbrella crate selects optional control-plane, operations, execution, and runtime crates while core and execution meet through the runner contract above the shared model and Taskvisor" width="968">
 </p>
 
 `solti-core` never depends on `solti-exec`.
 Execution backends implement the `solti-runner` contract and are registered by the binary.
 
-`solti-api` depends on core only through `core-adapter`.
-Its handler and transport boundaries can be used with another implementation.
-
-`solti-discover` is an outbound client.
-It does not run the agent API or depend on core.
+`solti-control` is an outbound client of Podium.
+It depends on core and model, and the agent that uses it listens on no port.
 
 `solti-tls` has no SDK dependencies.
 `solti-prometheus` connects to producers only through feature-selected adapters.
@@ -196,8 +190,7 @@ It does not run the agent API or depend on core.
 | [`solti-chain`](crates/solti-chain)           | Conditional sequential composition of nested workloads              |
 | [`solti-core`](crates/solti-core)             | Desired state, reconciliation, watches, history, and live output    |
 | [`solti-exec`](crates/solti-exec)             | Execution backends and host-process controls                        |
-| [`solti-api`](crates/solti-api)               | HTTP/JSON and gRPC Task APIs                                        |
-| [`solti-discover`](crates/solti-discover)     | Agent registration and heartbeat client                             |
+| [`solti-control`](crates/solti-control)       | Podium pull client: desired state, reports, and log upload          |
 | [`solti-tls`](crates/solti-tls)               | TLS and mTLS identities, trust roots, and rustls configuration      |
 | [`solti-observe`](crates/solti-observe)       | Structured logging and supervised timezone refresh                  |
 | [`solti-prometheus`](crates/solti-prometheus) | Metrics adapters, collectors, and exporter endpoint                 |
@@ -229,10 +222,10 @@ Routing is first-match: the first runner, in registration order, whose exact GVK
 Podium evaluates that runner, and there is no schema-aware routing.
 Core runs that runner's check at admission, before a write commits.
 There is no WASM type; an application that embeds an engine declares its own.
-See [routing and custom runners](docs/routing-and-custom-runners.md) and, for an upgrade, [migrating from 0.0.8 to 0.0.9](docs/migrating-from-0-0.md).
+See [routing and custom runners](docs/routing-and-custom-runners.md) and, for an upgrade, [migrating from 0.0.9 to 0.0.10](docs/migrating-from-0-0.md).
 
 `Embedded` carries an in-process `TaskRef` supplied by the binary.
-It bypasses runner routing and has no HTTP or gRPC representation.
+It bypasses runner routing and is never declared as a workload type.
 
 ### Conditional chains
 
@@ -241,7 +234,7 @@ Its steps are nested workloads, and exactly one step is active at a time.
 Each successful or failed step may select one next step.
 
 Chain is a declared workload type under `Task.spec.workload`.
-Existing HTTP and gRPC Task operations carry it without a new resource API.
+It needs no resource type beyond the declared workload.
 
 The outer Task owns timeout, restart, backoff, admission, cancellation, status, history, and output.
 Steps are not child Task resources and do not have independent lifecycle policies.
@@ -270,79 +263,78 @@ Core retains bounded `TaskRun` history separately from the current Task status.
 Current retained run values have a separate 256 MiB compact JSON budget by
 default. This logical payload bound does not measure allocator overhead or RSS.
 
-## Public Task API
+## Control plane
 
-`solti-api` exposes the same task operations over HTTP/JSON and gRPC:
+`solti-control` connects one agent to the Podium control plane in the pull model.
+The agent opens every connection and listens on no control port.
 
-| Operation   | Result                                               |
-|-------------|------------------------------------------------------|
-| Create      | Commit a new named Task                              |
-| Apply       | Create or update desired state                       |
-| Get         | Read one Task                                        |
-| List        | Filter and paginate a stable collection snapshot     |
-| Watch       | Stream retained changes and then live changes        |
-| Run history | Paginate a stable retained-attempt snapshot          |
-| Cancel      | Reach a terminal logical outcome while retaining desired state and history |
-| Logs        | Stream live stdout and stderr for an exact Task UID  |
-| Delete      | Reach a terminal logical outcome, then remove the Task and its history |
+`Control` runs as three embedded tasks inside the agent's own supervisor:
 
-HTTP uses the fixed root `/apis/solti.io/v1` in the current `solti-api` release.
-`HttpApi::build` returns the router and its generated OpenAPI 3.1 document.
+| Task                   | Does                                                                      |
+|------------------------|---------------------------------------------------------------------------|
+| `solti-control-poll`   | Long-polls `solti.agent.v1.AgentService` (up to 25 s) for the desired set |
+| `solti-control-report` | Reports changes about every second and a full report every 5 minutes     |
+| `solti-control-logs`   | Uploads task output: flush about every second or at 256 KiB              |
 
-Opening a live-output stream requires the current Task UID. Every returned event
-repeats that UID, and the stream remains pinned to the same Task incarnation and
-generation even if the name is deleted and recreated.
+Tasks labeled `solti.io/managed-by: podium.<store_id>` by the agent's Podium store are reconciled.
+Tasks without the label are never touched.
+Tasks of another store are orphans, kept until Podium sends `purge_orphans`.
 
-gRPC uses the `solti.task.v1` protobuf package.
-Generated server and client types are available from the crate.
+The log buffer holds 8 MiB of encoded records.
+The oldest records are dropped first and reported as `Lagged`.
+One upload is at most 1 MiB.
+Every failed call is retried with backoff and honors `RetryInfo`.
 
-Each SDK binary serves the API version compiled into its selected `solti-api` version.
-A control plane that manages different binary generations must route each advertised version to its matching contract.
+Create `Control` before the supervisor, pass its state and output sinks to the builder, then start it:
 
-Bearer authentication is disabled until the binary calls `with_auth` or `with_authenticator`.
-An optional `with_authorizer` policy runs before each validated Task API operation.
-The HTTP and gRPC boundaries enforce a 4 MiB request or message limit.
-Task and TaskRun list responses also have 4 MiB native-encoding limits.
+```rust,no_run
+use std::sync::Arc;
 
-Read the complete route, message, pagination, watch, and error contract in [`solti-api/CONTRACT.md`](crates/solti-api/CONTRACT.md).
+use solti::{
+    control::{Control, ControlConfig, MonotonicUptime},
+    core::SupervisorApi,
+    model::AgentId,
+    runner::RunnerRouter,
+};
 
-## Discovery
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let router = RunnerRouter::new();
+let config = ControlConfig::builder(
+    AgentId::new("agent-1")?,
+    "Agent 1",
+    "http://127.0.0.1:50061",
+    router.capabilities(),
+)
+.build()?;
+let control = Control::new(config, Arc::new(MonotonicUptime::new()))?;
+let api = Arc::new(
+    SupervisorApi::builder(router)
+        .with_state_sink(control.state_sink())
+        .with_output_sink(control.output_sink())
+        .start()
+        .await?,
+);
+control.start(&api).await?;
+# Ok(())
+# }
+```
 
-`solti-discover` advertises one agent endpoint, API version, runner capabilities, identity, and uptime to a control plane.
-
-The discovery loop is returned as an `Embedded` manifest and `TaskRef`.
-The binary decides whether to submit it to core.
-
-HTTP and gRPC transports are independent features.
-Retryable transport failures use the generated task's Taskvisor policy.
-Permanent configuration or authentication failures stop the task.
-
-Discovery does not expose an inbound server.
-It does not persist registration state.
-
-Read the versioned wire contract in [`solti-discover/CONTRACT.md`](crates/solti-discover/CONTRACT.md).
+Read [Connect an agent to Podium](docs/control-plane.md) for tokens, TLS, and limits.
 
 ## Authentication and TLS
 
 `solti-model::Token` is a redacted bearer secret with constant-time comparison.
-`solti-api` can verify it on every route and RPC.
-`solti-discover` can send it with every heartbeat.
-Discovery bearer tokens require HTTPS by default.
+`solti-control` sends it with every request.
+A token requires HTTPS by default.
 An explicit `allow_insecure_token_transport()` escape hatch exists for controlled
 development or loopback endpoints.
 
-The static token is authentication only.
-`solti-api` also exposes application hooks for bearer authentication and operation-level authorization.
-The SDK does not provide users, tenants, RBAC rules, tenant filtering, policy storage, secret rotation, or secret persistence.
+The token authenticates the agent to Podium.
+The SDK does not provide users, tenants, RBAC rules, policy storage, secret rotation, or secret persistence.
 
 `solti-tls` separates server identity, client identity, and trust roots.
-It supports TLS and mandatory client-certificate authentication.
-
-`api-grpc-tls` converts the shared server configuration for tonic.
-HTTP server TLS is owned by the server that hosts the axum router.
-`discover-tls` applies custom roots or mTLS to outbound HTTPS connections.
-
-The Task API configures bearer authentication and server TLS independently.
+`control-tls` lets the control client connect to `https://` endpoints, with platform roots or custom roots through `ClientTlsConfig`; any `https://` endpoint needs it.
+The agent authenticates by token only, so a client identity is refused.
 
 ## Execution backends and platform limits
 
@@ -443,8 +435,8 @@ Keep these boundaries explicit:
 - Snapshot pagination is consistent only while its continuation remains valid.
 - Task and TaskRun list pages are bounded by count and a 4 MiB native response limit.
 - Reconciliation is latest-wins and has no staged availability guarantee.
-- Discovery registration state is not persisted.
-- Static bearer authentication alone does not provide authorization or tenant isolation.
+- Control-plane connection state is not persisted.
+- A bearer token alone does not provide authorization or tenant isolation.
 - Host-process controls are hardening, not a complete untrusted-code sandbox.
 - The native container adapter provides no CRI or CNI implementation.
 - The SDK contains no durable log sink.
@@ -472,18 +464,13 @@ All umbrella features are off by default.
 | `exec-container`                 | Engine-neutral container runner                                       |
 | `exec-containerd`                | Native containerd 2.x adapter                                         |
 | `exec-seccomp`                   | Linux host-process seccomp renderer                                   |
-| `api`                            | API handler and model boundary                                        |
-| `api-http`, `api-grpc`           | HTTP or gRPC transport                                                |
-| `api-core-adapter`               | Adapter from the API handler to `SupervisorApi`                       |
-| `api-grpc-tls`                   | Shared TLS conversion for tonic                                       |
-| `discover`                       | Base discovery contracts                                              |
-| `discover-http`, `discover-grpc` | Outbound discovery transport                                          |
-| `discover-tls`                   | Custom roots or mTLS for discovery                                    |
+| `control`                        | Podium pull client; enables `core`                                    |
+| `control-tls`                    | HTTPS and custom roots for the control client                         |
 | `observe`                        | Logging configuration                                                 |
 | `observe-*`                      | Journald, log compatibility, or timezone refresh                      |
 | `prometheus-base`                | Prometheus namespace and base contracts                               |
 | `prometheus`                     | Runner and Taskvisor-controller metrics bundle                        |
-| `prometheus-*`                   | API, discovery, process, server, state, runner, or Taskvisor adapters |
+| `prometheus-*`                   | Process, server, state, runner, or Taskvisor adapters                 |
 | `prometheus-full`                | Every Prometheus adapter                                              |
 | `taskvisor-*`                    | Forwarded Taskvisor integrations                                      |
 | `tls`                            | Shared TLS and mTLS types                                             |
@@ -492,8 +479,7 @@ All umbrella features are off by default.
 `exec-seccomp` provides the filter implementation.
 Combine it with `exec-subprocess` to apply the filter to subprocess attempts.
 
-`api-http` and `api-grpc` do not enable core.
-Add `api-core-adapter` when the public API delegates to `SupervisorApi`.
+`control` enables core; without `control-tls` it connects to plaintext endpoints only.
 
 `full` compiles the native containerd adapter.
 Container execution remains Linux-only.
@@ -510,7 +496,7 @@ cargo run -p solti --example task_subprocess \
 Names identify the boundary:
 
 - `task_*` calls the in-process Task lifecycle directly;
-- `agent_*` assembles an API or discovery boundary;
+- `agent_*` assembles an agent connected to Podium;
 - `operations_*` composes metrics, logging, and maintenance.
 
 ### Task lifecycle
@@ -523,15 +509,11 @@ Names identify the boundary:
 | [task_custom_workload.rs](crates/solti/examples/task_custom_workload.rs) | `core,model-schema`            | Declared application-owned `TcpProbe` type and runner |
 | [task_containerd.rs](crates/solti/examples/task_containerd.rs)           | `core,exec-containerd`         | Native containerd 2.x attempt; Linux runtime required |
 
-### Agent boundaries
+### Podium agent
 
-| Example                                                                  | Features                                                  | Result                                            |
-|--------------------------------------------------------------------------|-----------------------------------------------------------|---------------------------------------------------|
-| [agent_http.rs](crates/solti/examples/agent_http.rs)                     | `api-core-adapter,api-http,exec-subprocess`               | HTTP Task API, OpenAPI, and runnable `curl` calls |
-| [agent_grpc.rs](crates/solti/examples/agent_grpc.rs)                     | `api-core-adapter,api-grpc,exec-subprocess`               | gRPC Task API, bearer auth, and `grpcurl` calls   |
-| [agent_grpc_mtls.rs](crates/solti/examples/agent_grpc_mtls.rs)           | `api-core-adapter,api-grpc-tls,exec-subprocess`           | Anonymous rejection and authenticated mTLS client |
-| [agent_http_discovery.rs](crates/solti/examples/agent_http_discovery.rs) | `api-core-adapter,api-http,discover-http,exec-subprocess` | Inbound Task API and outbound discovery heartbeat |
-| [agent_podium.rs](crates/solti/examples/agent_podium.rs)                 | `api-core-adapter,api-http,discover-http,exec-subprocess` | Podium deployment, real subprocess, and live output |
+| Example                                                  | Features                  | Result                                              |
+|----------------------------------------------------------|---------------------------|-----------------------------------------------------|
+| [agent_podium.rs](crates/solti/examples/agent_podium.rs) | `control,exec-subprocess` | Pull from Podium, real subprocess, and live output |
 
 The [Podium walkthrough](crates/solti/examples/podium/README.md) starts a local
 control plane and agent, creates a task in the browser, and explains placement,
@@ -544,8 +526,7 @@ deployment, live logs, and observed run history.
 | [operations_prometheus.rs](crates/solti/examples/operations_prometheus.rs) | `core,exec-subprocess,prometheus,prometheus-server,prometheus-state` | Supervised `/metrics` with real runtime samples |
 | [operations_observe.rs](crates/solti/examples/operations_observe.rs)       | `core,exec-subprocess,observe-timezone-sync`                         | Logging and supervised timezone maintenance     |
 
-`agent_http` and `agent_grpc` remain active until Ctrl-C.
-They print commands that can be run from a second terminal.
+`agent_podium` stays active until Ctrl-C and needs a running Podium.
 
 `operations_prometheus` serves `http://127.0.0.1:9090/metrics` until Ctrl-C.
 Set `SOLTI_METRICS_ADDR` to use another listen address.
@@ -561,8 +542,8 @@ task proto/vendor
 ```
 
 The task fetches the revision pinned in [`Taskfile.yml`](Taskfile.yml).
-Vendored Protobuf source trees are ignored by Git and included in published
-transport crates. Each transport crate generates Rust bindings into Cargo's
+Vendored Protobuf source trees are ignored by Git and included in the published
+`solti-control` crate. It generates Rust bindings into Cargo's
 `OUT_DIR` at build time; those artifacts are never committed.
 
 Run the workspace checks:
@@ -591,7 +572,7 @@ Issues and pull requests are welcome.
 Start with the relevant crate README.
 
 Read the architecture guides before changing the [model](crates/solti-model/ARCHITECTURE.md), [core](crates/solti-core/ARCHITECTURE.md), or [execution](crates/solti-exec/ARCHITECTURE.md) boundaries.
-Read the [Task API contract](crates/solti-api/CONTRACT.md) or [discovery contract](crates/solti-discover/CONTRACT.md) before changing wire behavior.
+Read the [`solti-control` README](crates/solti-control/README.md) before changing the control-plane client.
 Read the [observability guide](crates/solti-observe/README.md) when configuring SDK logging.
 
 Read the [contributing guide](https://github.com/soltiHQ/.github/blob/main/CONTRIBUTING.md) before a large change.

@@ -5,7 +5,7 @@ description: Locate every SDK crate by its responsibility and follow the contrac
 
 # Architecture and ownership
 
-The SDK is an acyclic workspace of twelve product crates.
+The SDK is an acyclic workspace of eleven product crates.
 The application is the composition root: it selects features, registers
 implementations, supplies configuration, starts services, and joins shutdown.
 The `solti` facade forwards features and namespaces. It owns no runtime logic.
@@ -21,8 +21,7 @@ The `solti` facade forwards features and namespaces. It owns no runtime logic.
 | [`solti-exec`](../crates/solti-exec/src/lib.rs) | Subprocess, container-engine, native containerd, and host-process implementations, and the `Subprocess` and `Container` workload types | A binary chooses execution and platform policy without coupling them to core. | [Subprocesses](subprocesses.md), [containers and isolation](containers-and-isolation.md) |
 | [`solti-cron`](../crates/solti-cron/src/lib.rs) | IANA timezone calendars and sequential scheduled TaskRef invocations | Scheduling composes with the Taskvisor task contract without depending on core or execution backends. | [Calendars](cron-scheduling.md) |
 | [`solti-chain`](../crates/solti-chain/src/lib.rs) | Conditional sequential composition inside one outer Task | Existing workload runners can be combined without adding child Task resources or a new transport API. | [Chains](chains.md) |
-| [`solti-api`](../crates/solti-api/src/lib.rs) | Handler contract, HTTP/gRPC boundaries, authentication and authorization hooks, optional core adapter | Transports can serve core or an application-owned handler. | [Task API](serving-api.md), [authentication](tls-and-authentication.md) |
-| [`solti-discover`](../crates/solti-discover/src/lib.rs) | Outbound registration and supervised heartbeat construction | Advertising an agent is independent of how its inbound API is served. | [Discovery](discovery.md) |
+| [`solti-control`](../crates/solti-control/src/lib.rs) | Outbound pull client of Podium: desired-set reconciliation, reports, log upload, managed-by label | The agent opens every connection and listens on no control port. | [Control plane](control-plane.md) |
 | [`solti-tls`](../crates/solti-tls/src/lib.rs) | PEM material, identities, trust roots, loaded TLS/mTLS configurations | Inbound and outbound integrations share TLS types without depending on core. | [TLS and authentication](tls-and-authentication.md) |
 | [`solti-observe`](../crates/solti-observe/src/lib.rs) | Global logging configuration and optional timezone-maintenance task | A binary chooses logging and supervises maintenance explicitly. | [Observability](observability.md) |
 | [`solti-prometheus`](../crates/solti-prometheus/src/lib.rs) | Feature-selected producer adapters, collectors, registry helpers, exporter task | Metrics producers keep their own contracts; a binary chooses what to connect and expose. | [Observability](observability.md) |
@@ -34,8 +33,7 @@ admission.
 ## Distinguish dependency direction from runtime flow
 
 Core and execution both consume the runner contract; core does not depend on exec.
-API depends on core only when its `core-adapter` feature is selected.
-Discovery does not depend on core and does not start an inbound server.
+Control depends on core and model, plus TLS with its `tls` feature, and starts no inbound server.
 TLS has no SDK dependencies. Prometheus dependencies are selected by adapter features.
 No component depends on the `solti` facade.
 
@@ -43,22 +41,20 @@ No component depends on the `solti` facade.
 flowchart TB
 accTitle: Application composition and dependency boundaries
 accDescr: The application connects independent SDK layers. Core and execution share the runner contract rather than depending on each other.
-App["Application binary"] --> API["API: handler and transport"]
-App --> Core["Core: resource runtime"]
+App["Application binary"] --> Core["Core: resource runtime"]
 App --> Exec["Exec or application runner"]
 App --> Chain["Chain runner"]
 App --> Cron["Cron calendar wrapper"]
 Cron --> TV["Taskvisor task contract"]
-App --> Discovery["Discovery client"]
+App --> Control["Control client"]
 App --> Ops["Logging, TLS, metrics"]
-API -->|"optional core adapter"| Core
+Control --> Core
 Core --> Runner["Runner contract"]
 Exec --> Runner
 Chain --> Runner
 Runner --> Model["Model contracts"]
 Core --> Model
-API --> Model
-Discovery --> Model
+Control --> Model
 Runner --> TV["Taskvisor task contract"]
 Core --> TV
 ```
@@ -72,19 +68,19 @@ are the source of dependency and feature selection.
 | Process | Handoffs | Boundary to preserve |
 |---|---|---|
 | Routed Task execution | Model manifest → core commit → runner selection/build → Taskvisor → backend attempt | Build is not execution; commit is not admission or success. |
-| Embedded maintenance | Application or discover/observe/Prometheus creates manifest + TaskRef → core → Taskvisor | No runner selection and no public Embedded transport representation. |
+| Embedded maintenance | Application, control or observe/Prometheus creates manifest + TaskRef → core → Taskvisor | No runner selection; the control client reconciles only tasks labeled by its Podium store. |
 | Desired-state replacement | Model spec revision → core coordinator → cancellable runner build → runtime replacement → status | Latest wins; no staged rollout or rollback of accepted external effects. |
 | Conditional work | Chain workload → runner catalog → nested executable tasks → one outer Taskvisor attempt | One active step; outer policy, status, history, and output remain the resource boundary. |
-| Remote management | Client → API authentication/authorization → handler/core adapter → core | Transport success keeps the underlying operation's acknowledgement boundary. |
-| Live output | Backend → runner OutputSink → core channel → Rust subscriber or API stream | Bounded and lossy; exact Task identity matters. |
+| Remote management | Podium desired set → Poll → control reconciler → core | The agent pulls; delivery of desired state is not execution success. |
+| Live output | Backend → runner OutputSink → core channel → Rust subscriber or control log upload | Bounded and lossy; exact Task identity matters. |
 | State export | Core commit → ordered state dispatcher → application TaskStateSink | Callback admission is not a database transaction or restart recovery. |
-| Agent advertisement | Runner capability snapshot + advertised endpoint → discovery task → control plane | Outbound heartbeat endpoint and inbound advertised endpoint are independent. |
+| Agent reporting | Runner capability snapshot + core state and output sinks → control tasks → Podium | Report and log delivery are best effort and bounded; the agent listens on no port. |
 | Metrics | Producer hooks, Taskvisor events, core snapshots → adapters/collectors → Registry → exporter | Event delivery, state reads, and scrape completion have different guarantees. |
 
 ## Keep these owners explicit
 
 Core owns its observer, coordinator, state, retention worker, and configured
-persistence dispatchers. It does not own an application's HTTP server,
+persistence dispatchers. It does not own an application's listener,
 external database, containerd daemon, or all backend cleanup workers merely
 because a runner was registered.
 
@@ -99,5 +95,5 @@ finalizer. See [agent assembly](building-an-agent.md) and
 - [Core source guide](../crates/solti-core/ARCHITECTURE.md): resource commit, reconciliation, observer, output, shutdown.
 - [Runner router](../crates/solti-runner/src/router.rs): immutable registration snapshots and build entry points.
 - [Execution source guide](../crates/solti-exec/ARCHITECTURE.md): attempt ownership, platform controls, and cleanup.
-- [Task API contract](../crates/solti-api/CONTRACT.md) and [discovery contract](../crates/solti-discover/CONTRACT.md): public network boundaries.
+- [Control client](../crates/solti-control/src/control.rs): embedded poll, report and log tasks.
 - [API reference map](api-reference.md): every product crate and its public entry points.

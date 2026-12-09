@@ -20,7 +20,7 @@
 //!   └── lagged      ──▶ skipped, skippedBytes
 //! ```
 //!
-//! `solti-api` maps the same domain events to the separate protobuf shape.
+//! `solti-control` maps the same domain events to the separate protobuf shape for log upload.
 
 use std::time::SystemTime;
 

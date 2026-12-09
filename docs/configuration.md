@@ -25,7 +25,7 @@ not benchmark-derived sizing recommendations. `MiB` means 1,048,576 bytes.
 | Live task output | `OutputConfig` | Per-task event/payload bounds, chunk truncation, shared payload budget. |
 | Persistence dispatch | `PersistenceConfig` plus optional sinks | State delivery admission and best-effort output callback capacity. |
 | Execution backend | Exec configuration or custom runner | Platform authority, host controls, container engine and cleanup behavior. |
-| Network and operations | API, discovery, TLS, logger and exporter configuration | Independent connection, authentication, heartbeat, scrape, and service policies. |
+| Network and operations | Control client, TLS, logger and exporter configuration | Independent connection, authentication, report, scrape, and service policies. |
 
 Pass core/runtime/controller/output/persistence settings to
 `SupervisorApiBuilder` before `start`. Features and builder calls do not
@@ -201,8 +201,7 @@ configuration or fail to start an owned worker.
 ## Follow the boundary-specific settings
 
 - [Subprocesses](subprocesses.md) and [containers and isolation](containers-and-isolation.md): host controls, execution limits, engine ownership.
-- [Task API](serving-api.md): transport request/response budgets and authentication policy.
-- [Discovery](discovery.md): heartbeat interval, connect/request deadlines, holds and backoff.
+- [Control plane](control-plane.md): connect timeout, report and log flush intervals, log buffer size, token and TLS.
 - [TLS and authentication](tls-and-authentication.md): trust material and access decisions.
 - [Observability](observability.md): logging, scrape capacity/bytes/deadlines and metric injection.
 - [Production boundaries](production-boundaries.md): compose these limits into an application contract.

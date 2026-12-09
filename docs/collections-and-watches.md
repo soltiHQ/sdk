@@ -133,5 +133,4 @@ Task watches close when supervisor shutdown begins, before the runtime drain. St
 ## See also
 
 - [Output and history](output-and-history.md) for retained attempt semantics.
-- [Serving an API](serving-api.md) for adapter boundaries.
 - [Task resources](task-resources.md) for identity and resource versions.
