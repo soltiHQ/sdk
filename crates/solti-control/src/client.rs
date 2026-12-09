@@ -169,13 +169,14 @@ impl Client {
 pub(crate) struct Hold(Mutex<Option<Instant>>);
 
 impl Hold {
-    /// Holds the next call for the `RetryInfo` delay of `status`, at most one hour.
-    pub(crate) fn advise(&self, status: &tonic::Status) {
+    /// Holds the next call for the `RetryInfo` delay of `status`, at most one
+    /// hour; returns whether `status` carried a delay.
+    pub(crate) fn advise(&self, status: &tonic::Status) -> bool {
         let Some(delay) = status
             .get_details_retry_info()
             .and_then(|info| info.retry_delay)
         else {
-            return;
+            return false;
         };
         if delay > MAX_HOLD {
             tracing::warn!(
@@ -186,6 +187,7 @@ impl Hold {
             );
         }
         *self.lock() = Instant::now().checked_add(delay.min(MAX_HOLD));
+        true
     }
 
     /// Drops the hold after a successful call.
@@ -304,14 +306,14 @@ mod tests {
     #[test]
     fn retry_info_sets_a_capped_hold() {
         let hold = Hold::default();
-        hold.advise(&tonic::Status::unavailable("no retry info"));
+        assert!(!hold.advise(&tonic::Status::unavailable("no retry info")));
         assert_eq!(hold.remaining(), None);
 
-        hold.advise(&unavailable(Duration::from_secs(2)));
+        assert!(hold.advise(&unavailable(Duration::from_secs(2))));
         let remaining = hold.remaining().expect("hold set");
         assert!(remaining <= Duration::from_secs(2) && remaining > Duration::from_secs(1));
 
-        hold.advise(&unavailable(Duration::from_secs(7_200)));
+        assert!(hold.advise(&unavailable(Duration::from_secs(7_200))));
         let remaining = hold.remaining().expect("hold set");
         assert!(remaining <= MAX_HOLD && remaining > MAX_HOLD - Duration::from_secs(60));
 

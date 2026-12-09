@@ -3,10 +3,12 @@
 //! [`FakePodium`] serves the generated `AgentService` on `127.0.0.1:0`.
 //! It keeps one desired state, holds a Poll until the store or revision moves
 //! past what the agent applied or its hold ends, and records every call.
+//! [`Capture`] records the client's `tracing` events.
 
 mod podium;
 
 use std::collections::VecDeque;
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,10 @@ use tokio::sync::watch;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Code, Request, Response, Status};
 use tonic_types::{ErrorDetails, StatusExt};
+use tracing::dispatcher::DefaultGuard;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Level, Metadata, Subscriber};
 
 use crate::proto::agent::agent_service_server::{AgentService, AgentServiceServer};
 use crate::proto::agent::{
@@ -276,10 +282,18 @@ pub(super) async fn agent(
     server: &Server,
     tune: impl FnOnce(ControlConfigBuilder) -> ControlConfigBuilder,
 ) -> Arc<SupervisorApi> {
+    agent_at(server.endpoint.clone(), tune).await
+}
+
+/// [`agent`] for any endpoint, such as one that refuses connections.
+pub(super) async fn agent_at(
+    endpoint: String,
+    tune: impl FnOnce(ControlConfigBuilder) -> ControlConfigBuilder,
+) -> Arc<SupervisorApi> {
     let builder = ControlConfig::builder(
         AgentId::new("agent-1").unwrap(),
         "Agent 1",
-        server.endpoint.clone(),
+        endpoint,
         capabilities(),
     )
     .report_interval_ms(100)
@@ -322,5 +336,84 @@ pub(super) fn chatty(store: &str, name: &str, line: &str, repeat: u64) -> Desire
             serde_json::json!({ "wait": false, "echo": line, "repeat": repeat }),
         )),
         cancel_epoch: 0,
+    }
+}
+
+/// One captured `tracing` event: when, at which level, and its fields as `name=value`.
+#[derive(Clone, Debug)]
+pub(super) struct Captured {
+    pub(super) at: Instant,
+    pub(super) level: Level,
+    pub(super) fields: String,
+}
+
+/// Records the `solti_control` events of the thread it is installed on.
+///
+/// The tests run on the current-thread runtime, so the embedded tasks log on
+/// the test's thread.
+#[derive(Default)]
+pub(super) struct Capture(Mutex<Vec<Captured>>);
+
+impl Capture {
+    /// Installs a capture as the thread's default subscriber until the guard drops.
+    pub(super) fn install() -> (Arc<Self>, DefaultGuard) {
+        let capture = Arc::new(Self::default());
+        let dispatch = tracing::Dispatch::new(CaptureSubscriber(Arc::clone(&capture)));
+        let guard = tracing::dispatcher::set_default(&dispatch);
+        tracing::callsite::rebuild_interest_cache();
+        (capture, guard)
+    }
+
+    /// The captured events whose fields contain `text`, oldest first.
+    pub(super) fn events(&self, text: &str) -> Vec<Captured> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|event| event.fields.contains(text))
+            .cloned()
+            .collect()
+    }
+}
+
+struct CaptureSubscriber(Arc<Capture>);
+
+impl Subscriber for CaptureSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.target().starts_with("solti_control")
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Captured {
+                at: Instant::now(),
+                level: *event.metadata().level(),
+                fields: fields.0,
+            });
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+struct Fields(String);
+
+impl Visit for Fields {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        let _ = write!(self.0, "{}={value:?} ", field.name());
     }
 }

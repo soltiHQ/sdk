@@ -77,6 +77,8 @@ Shut the application down through the supervisor as usual; its shutdown stops th
 
 Every failed call is retried with backoff.
 A `google.rpc.RetryInfo` delay on a refused call holds the next call of that kind.
+A failed call logs a warning with its status, such as a refused token or a failed connection; an `Unavailable` or `ResourceExhausted` refusal that holds the next call logs at debug.
+The first Poll that Podium answers, and the first after a failed Poll, logs `registered with the control plane` at info with `store_id` and `revision`; an attempt that only waits out a hold never does.
 A successful connection to Podium is not a readiness check of any workload.
 
 ## Authenticate with a token

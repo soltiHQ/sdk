@@ -17,6 +17,12 @@
 //! same kind, at most one hour. An attempt that finds a hold waits at most one
 //! minute of it and ends, so a long hold never reaches the attempt timeout.
 //! Report and log flush intervals are at most one minute for the same reason.
+//! A failed call logs a warning, unless its refusal holds the next call: an
+//! `Unavailable` or `ResourceExhausted` with `RetryInfo` logs at debug.
+//!
+//! The first Poll the control plane answers, and the first after a failed
+//! Poll, logs "registered with the control plane". An attempt that only waits
+//! out a hold sends nothing, so it never counts.
 //!
 //! Report attempts send nothing before the first desired state is applied.
 //! A newly applied revision is always reported; a new store or a purge of
@@ -28,8 +34,10 @@
 //!
 //! The tasks hold a weak reference to the supervisor, which owns them.
 
+use std::error::Error as _;
 use std::fmt::Display;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -42,6 +50,7 @@ use solti_model::{
     TaskManifest, TaskSpec, TaskWorkload,
 };
 use taskvisor::{TaskContext, TaskError, TaskFn, TaskRef};
+use tonic::Code;
 use tracing::{debug, info, warn};
 
 use crate::client::{Client, Hold};
@@ -199,6 +208,7 @@ impl Control {
             full_report_interval: Duration::from_millis(self.config.full_report_interval_ms),
             log_flush_interval: Duration::from_millis(self.config.log_flush_interval_ms),
             log_flush_bytes: self.config.log_flush_bytes,
+            registered: AtomicBool::new(false),
             poll_hold: Hold::default(),
             report_hold: Hold::default(),
             logs_hold: Hold::default(),
@@ -260,6 +270,8 @@ struct Shared {
     full_report_interval: Duration,
     log_flush_interval: Duration,
     log_flush_bytes: usize,
+    /// Whether the last Poll was answered; a failed Poll clears it.
+    registered: AtomicBool,
     poll_hold: Hold,
     report_hold: Hold,
     logs_hold: Hold,
@@ -285,9 +297,20 @@ impl Shared {
         let response = match ctx.run_until_cancelled(self.client.poll(request)).await? {
             Ok(response) => {
                 self.poll_hold.clear();
+                if !self.registered.swap(true, Ordering::Relaxed) {
+                    info!(
+                        event = "control.registered",
+                        store_id = %response.store_id,
+                        revision = response.revision,
+                        "registered with the control plane"
+                    );
+                }
                 response
             }
-            Err(status) => return Err(failed("poll", &self.poll_hold, status)),
+            Err(status) => {
+                self.registered.store(false, Ordering::Relaxed);
+                return Err(failed("poll", &self.poll_hold, status));
+            }
         };
         self.take_in(&attached, &response.want_schemas, now);
 
@@ -477,16 +500,45 @@ async fn wait_hold(ctx: &TaskContext, hold: &Hold) -> Result<bool, TaskError> {
 }
 
 /// Applies the hold a refused call advises and converts it into a retryable error.
+///
+/// A transient refusal, `Unavailable` or `ResourceExhausted` that holds the
+/// next call, logs at debug; any other failure, such as a refused token or a
+/// failed connection, logs a warning.
 fn failed(call: &'static str, hold: &Hold, status: tonic::Status) -> TaskError {
-    hold.advise(&status);
-    debug!(
-        event = "control.call_failed",
-        call,
-        code = ?status.code(),
-        message = status.message(),
-        "control-plane call failed; retrying"
-    );
+    let held = hold.advise(&status);
+    if held && matches!(status.code(), Code::Unavailable | Code::ResourceExhausted) {
+        debug!(
+            event = "control.call_failed",
+            call,
+            code = ?status.code(),
+            message = status.message(),
+            "control-plane call failed; retrying"
+        );
+    } else {
+        warn!(
+            event = "control.call_failed",
+            call,
+            code = ?status.code(),
+            error = %describe(&status),
+            "control-plane call failed; retrying"
+        );
+    }
     TaskError::fail_from(ControlError::Status(Box::new(status)))
+}
+
+/// The message of `status` and the sources behind it, such as a TLS or connect error.
+fn describe(status: &tonic::Status) -> String {
+    let mut text = status.message().to_owned();
+    let mut source = status.source();
+    while let Some(error) = source {
+        let cause = error.to_string();
+        if !text.contains(&cause) {
+            text.push_str(": ");
+            text.push_str(&cause);
+        }
+        source = error.source();
+    }
+    text
 }
 
 fn manifest(name: &str) -> Result<TaskManifest, ControlError> {

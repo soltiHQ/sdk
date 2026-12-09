@@ -2,8 +2,9 @@ use std::time::{Duration, Instant};
 
 use prost::Message;
 use solti_model::{TaskPhase, Token};
+use tracing::Level;
 
-use super::{HOLD, Server, TOKEN, agent, chatty, echo, eventually};
+use super::{Capture, HOLD, Server, TOKEN, agent, agent_at, chatty, echo, eventually};
 use crate::proto::agent::log_record::Kind;
 use crate::proto::agent::{DesiredState, DesiredTask, ReportRequest, WorkloadSchema};
 use crate::proto::task::TaskPhase as WirePhase;
@@ -433,6 +434,136 @@ async fn uploads_stay_under_one_mebibyte() {
     .await;
     assert!(first <= 1 << 20, "upload of {first} bytes");
     assert!(first > (1 << 20) - 16 * 1024, "upload of {first} bytes");
+
+    api.shutdown().await.expect("shutdown");
+}
+
+const REGISTERED: &str = "registered with the control plane";
+
+fn accepted_polls(server: &Server) -> usize {
+    server
+        .podium
+        .inspect(|state| state.polls.iter().filter(|call| call.accepted).count())
+}
+
+#[tokio::test]
+async fn registration_is_logged_once_and_again_after_a_failure() {
+    let (capture, _guard) = Capture::install();
+    let server = Server::start(Duration::from_millis(200), None).await;
+    server.podium.set_desired("s1", 1, vec![], false);
+    let api = agent(&server, |config| config).await;
+
+    eventually("three accepted Polls", || {
+        (accepted_polls(&server) >= 3).then_some(())
+    })
+    .await;
+    let registered = capture.events(REGISTERED);
+    assert_eq!(registered.len(), 1, "{registered:?}");
+    assert_eq!(registered[0].level, Level::INFO);
+    assert!(
+        registered[0].fields.contains("store_id=s1"),
+        "{registered:?}"
+    );
+    assert!(
+        registered[0].fields.contains("revision=1"),
+        "{registered:?}"
+    );
+
+    server.podium.fail_next_poll(Duration::from_millis(100));
+    eventually("a second registration after the refused Poll", || {
+        (capture.events(REGISTERED).len() == 2).then_some(())
+    })
+    .await;
+
+    api.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_held_attempt_is_not_a_registration() {
+    let (capture, _guard) = Capture::install();
+    let server = Server::start(HOLD, None).await;
+    server.podium.fail_next_poll(Duration::from_secs(2));
+    server.podium.set_desired("s1", 1, vec![], false);
+    let api = agent(&server, |config| config).await;
+
+    let held = eventually("a Poll attempt held by RetryInfo", || {
+        capture.events("control.retry_hold").into_iter().next()
+    })
+    .await;
+    let registered = eventually("the registration", || {
+        capture.events(REGISTERED).into_iter().next()
+    })
+    .await;
+    let answered = server
+        .podium
+        .inspect(|state| {
+            state
+                .polls
+                .iter()
+                .find(|call| call.accepted)
+                .map(|call| call.at)
+        })
+        .expect("an accepted Poll");
+    assert!(held.at < answered, "the held attempt sent no Poll");
+    assert!(
+        registered.at > answered,
+        "registration waits for the answered Poll, not the held attempt"
+    );
+    let refusals = capture.events("control.call_failed");
+    assert!(
+        !refusals.is_empty() && refusals.iter().all(|event| event.level == Level::DEBUG),
+        "a RetryInfo hold stays at debug: {refusals:?}"
+    );
+
+    api.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_refused_token_is_logged_as_a_warning() {
+    let (capture, _guard) = Capture::install();
+    let server = Server::start(HOLD, Some(TOKEN)).await;
+    server.podium.set_desired("s1", 1, vec![], false);
+    let api = agent(&server, |config| {
+        config
+            .with_token(Token::new("not-the-token").unwrap())
+            .allow_insecure_token_transport()
+    })
+    .await;
+
+    let warning = eventually("a warning for the refused Poll", || {
+        capture
+            .events("call=\"poll\"")
+            .into_iter()
+            .find(|event| event.level == Level::WARN)
+    })
+    .await;
+    assert!(
+        warning.fields.contains("code=Unauthenticated"),
+        "{warning:?}"
+    );
+    assert!(
+        warning.fields.contains("invalid bearer token"),
+        "{warning:?}"
+    );
+    assert!(capture.events(REGISTERED).is_empty());
+
+    api.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_failed_connection_is_logged_as_a_warning() {
+    let (capture, _guard) = Capture::install();
+    let api = agent_at("http://127.0.0.1:9".to_owned(), |config| config).await;
+
+    let warning = eventually("a warning for the failed connection", || {
+        capture
+            .events("call=\"poll\"")
+            .into_iter()
+            .find(|event| event.level == Level::WARN)
+    })
+    .await;
+    assert!(warning.fields.contains("code=Unavailable"), "{warning:?}");
+    assert!(capture.events(REGISTERED).is_empty());
 
     api.shutdown().await.expect("shutdown");
 }
