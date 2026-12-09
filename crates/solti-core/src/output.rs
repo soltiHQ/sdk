@@ -34,7 +34,8 @@
 //! The budget excludes events already yielded to callers and copies queued for
 //! an external output sink.
 //! External output callback copies use a separate hard count bound. Its default
-//! is 2048 accepted events, including the active callback.
+//! is 2048 accepted events, including the active callback. Copies that bound
+//! drops reach the sink as one [`OutputEvent::Lagged`] per task incarnation.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -884,14 +885,16 @@ mod tests {
         first: AtomicBool,
         entered: mpsc::SyncSender<()>,
         release: Mutex<mpsc::Receiver<()>>,
+        events: Mutex<Vec<TaskOutputEvent>>,
     }
 
     impl TaskOutputSink for BlockingFirstOutputSink {
-        fn on_event(&self, _event: &TaskOutputEvent) {
+        fn on_event(&self, event: &TaskOutputEvent) {
             if self.first.swap(false, Ordering::AcqRel) {
                 self.entered.send(()).unwrap();
                 self.release.lock().unwrap().recv().unwrap();
             }
+            self.events.lock().unwrap().push(event.clone());
         }
     }
 
@@ -1651,11 +1654,13 @@ mod tests {
     async fn callback_overload_drops_only_the_callback_copy() {
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let persistence: TaskOutputSinkHandle = Arc::new(BlockingFirstOutputSink {
+        let recording = Arc::new(BlockingFirstOutputSink {
             first: AtomicBool::new(true),
             entered: entered_tx,
             release: Mutex::new(release_rx),
+            events: Mutex::new(Vec::new()),
         });
+        let persistence: TaskOutputSinkHandle = recording.clone();
         let persistence_config = PersistenceConfig::new()
             .try_with_output_queue_capacity(1)
             .unwrap();
@@ -1666,7 +1671,7 @@ mod tests {
         )
         .unwrap();
         let task_id = TaskId::new("output-callback-overload").unwrap();
-        hub.ensure_channel(task_id.clone());
+        let task_uid = hub.ensure_channel(task_id.clone());
         let mut output = hub.subscribe(&task_id).expect("output subscription");
         let sink = hub.sink_for(&task_id, 1, 1).expect("attempt sink");
 
@@ -1697,9 +1702,24 @@ mod tests {
         hub.shutdown_persistence().await;
         let status = hub.persistence_status().unwrap();
         assert_eq!(status.queued(), 0);
-        assert_eq!(status.delivered(), 1);
+        assert_eq!(status.delivered(), 2);
         assert_eq!(status.dropped(), 1);
         assert!(!status.accepting());
+
+        let events = recording.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.task_uid() == &task_uid));
+        assert!(matches!(
+            events[0].event(),
+            OutputEvent::Chunk(chunk) if &chunk.line[..] == b"first"
+        ));
+        assert_eq!(
+            events[1].event(),
+            &OutputEvent::Lagged {
+                skipped: 1,
+                skipped_bytes: 6,
+            }
+        );
     }
 
     #[tokio::test]

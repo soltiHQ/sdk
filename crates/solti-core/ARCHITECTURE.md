@@ -634,9 +634,15 @@ The event carries both task name and resource UID so output from different incar
 Live broadcast happens before output callback-copy admission.
 The sink runs on one dedicated worker behind a separate hard event-count bound.
 The default bound is 2048 accepted events, including the active callback.
-Runner publication never waits for output callback capacity or an admission lock.
-A full, closed, contended, or unhealthy dispatcher drops only the callback copy;
+Runner publication never waits for output callback capacity; it only takes a
+short admission lock.
+A full, closed, or unhealthy dispatcher drops only the callback copy;
 task execution and live delivery continue.
+A copy the full queue drops is counted for its task incarnation. The sink
+receives one `OutputEvent::Lagged` with those counts for each such incarnation,
+carried by the next accepted copy or sent once the queue drains, before any
+later copy of that incarnation.
+A closed or unhealthy dispatcher accepts nothing again, so it marks no gap.
 `SupervisorApi::output_persistence_status` reports accepting, sticky health,
 buffered and active ownership, hard capacity, callbacks that returned, callbacks
 that panicked, and callback copies rejected by admission.

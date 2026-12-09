@@ -94,7 +94,7 @@ or unavailable nested workload.
 | Live output | Slow readers and aggregate payload pressure can produce `Lagged`; oversized chunks can be truncated. |
 | Taskvisor subscriber events | Delivery is best-effort; queue size is not an authoritative lifecycle history. |
 | State persistence hook | Ordered callback delivery does not implement a durable database or restart restore. |
-| Output persistence hook | The external copy can be dropped independently of the live stream. |
+| Output persistence hook | The external copy can be dropped independently of the live stream. Copies a full queue drops reach the sink as `Lagged`; a closed or failed dispatcher drops without a marker. |
 
 An output subscription needs the current Task UID as well as the name.
 Do not reuse a subscription across resource recreation without resolving that UID.

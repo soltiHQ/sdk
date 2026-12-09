@@ -148,7 +148,8 @@ impl SupervisorApiBuilder {
     ///
     /// Core invokes the sink on a dedicated worker. Runner publication never
     /// waits for queue capacity. A full or unhealthy dispatcher drops only the
-    /// external callback copy. [`SupervisorApi::output_persistence_status`]
+    /// external callback copy; copies the full queue drops reach the sink as
+    /// `OutputEvent::Lagged`. [`SupervisorApi::output_persistence_status`]
     /// exposes admission, health, and delivery counters after startup.
     /// The sink must eventually return so shutdown can drain accepted events.
     /// Polling [`SupervisorApi::shutdown`] on the callback worker panics before

@@ -7,11 +7,13 @@
 //! fair admission; Taskvisor callback workers use the same admission future on
 //! their dedicated threads. Events enter the queue after the state lock is
 //! released. One worker delivers callbacks in commit order and shutdown drains
-//! that queue. Output callbacks use a separate bounded, nonblocking, best-effort
-//! dispatcher.
+//! that queue. Output callbacks use a separate bounded, best-effort dispatcher
+//! that never waits for capacity and marks the copies its full queue drops
+//! with `Lagged`.
 
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     future::Future,
     io,
     num::NonZeroUsize,
@@ -1036,8 +1038,14 @@ impl TaskOutputEvent {
 ///
 /// Core invokes this callback on one dedicated output-persistence worker. The
 /// sink receives output from the first event because it is installed before
-/// runners start. Runner publication never waits for callback capacity. A full,
-/// closed, contended, or unhealthy dispatcher drops only the callback copy.
+/// runners start. Runner publication never waits for callback capacity; it only
+/// takes a short admission lock. A full, closed, or unhealthy dispatcher drops
+/// only the callback copy. A copy the full queue drops is counted, by events
+/// and line bytes, for its task incarnation: before the next copy it delivers,
+/// or once its queue drains, the worker delivers one [`OutputEvent::Lagged`]
+/// with those counts for each such incarnation. A closed or unhealthy
+/// dispatcher accepts nothing again, so its drops show only in
+/// [`TaskOutputSinkStatus::dropped`].
 /// A callback panic is not retried, marks health false, and closes new admission;
 /// the worker drains events accepted before that panic. If a custom panic
 /// payload or a reporting payload panics again from its destructor, core forgets
@@ -1092,7 +1100,7 @@ impl TaskOutputSinkStatus {
         self.capacity
     }
 
-    /// Returns callbacks that returned normally.
+    /// Returns callbacks that returned normally, `Lagged` deliveries included.
     ///
     /// The callback API cannot report application-level storage success.
     pub fn delivered(self) -> u64 {
@@ -1108,16 +1116,60 @@ impl TaskOutputSinkStatus {
 
     /// Returns callback copies rejected by admission.
     ///
-    /// A full, closed, contended, or unhealthy dispatcher rejects only the
-    /// external callback copy. Live output and task execution continue.
+    /// A full, closed, or unhealthy dispatcher rejects only the external
+    /// callback copy. Live output and task execution continue. The sink also
+    /// receives the copies a full queue rejected as `Lagged`.
     pub fn dropped(self) -> u64 {
         self.dropped
     }
 }
 
+/// Copies of one task incarnation the full queue dropped.
+#[derive(Default)]
+struct OutputLoss {
+    events: u64,
+    bytes: u64,
+}
+
+impl OutputLoss {
+    fn add(&mut self, event: &OutputEvent) {
+        let (events, bytes) = match event {
+            OutputEvent::Chunk(chunk) => (1, chunk.line.len() as u64),
+            OutputEvent::Lagged {
+                skipped,
+                skipped_bytes,
+            } => (*skipped, *skipped_bytes),
+            _ => (1, 0),
+        };
+        self.events = self.events.saturating_add(events);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+type OutputLosses = BTreeMap<(TaskId, Uid), OutputLoss>;
+
+fn lagged_event((task, task_uid): (TaskId, Uid), loss: OutputLoss) -> TaskOutputEvent {
+    TaskOutputEvent::new(
+        task,
+        task_uid,
+        OutputEvent::Lagged {
+            skipped: loss.events,
+            skipped_bytes: loss.bytes,
+        },
+    )
+}
+
 struct OutputDispatcherAdmission {
     accepting: bool,
     sender: Option<mpsc::Sender<OutputDispatchEvent>>,
+    lost: OutputLosses,
+}
+
+impl OutputDispatcherAdmission {
+    fn lose(&mut self, event: TaskOutputEvent) {
+        let (task, task_uid, event) = event.into_parts();
+        self.lost.entry((task, task_uid)).or_default().add(&event);
+    }
 }
 
 struct OutputDispatcherMetrics {
@@ -1167,6 +1219,26 @@ impl OutputDispatcherMetrics {
     fn drop_callback_copy(&self) {
         saturating_increment(&self.dropped);
     }
+
+    /// Takes the recorded losses once nothing is queued, with a permit that
+    /// counts their delivery as the active callback.
+    fn take_idle_losses(self: &Arc<Self>) -> Option<(OutputLosses, OutputQueuePermit)> {
+        if self.queued.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let mut admission = self.admission.lock();
+        if admission.lost.is_empty()
+            || !self.healthy.load(Ordering::Acquire)
+            || self.queued.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        let permit = OutputQueuePermit {
+            metrics: Arc::clone(self),
+        };
+        Some((std::mem::take(&mut admission.lost), permit))
+    }
 }
 
 struct OutputQueuePermit {
@@ -1185,8 +1257,9 @@ impl Drop for OutputQueuePermit {
 }
 
 struct OutputDispatchEvent {
+    lagged: OutputLosses,
     event: TaskOutputEvent,
-    _permit: OutputQueuePermit,
+    permit: OutputQueuePermit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1248,6 +1321,7 @@ impl OutputEventDispatcher {
             admission: Mutex::new(OutputDispatcherAdmission {
                 accepting: true,
                 sender: Some(sender),
+                lost: OutputLosses::new(),
             }),
             accepting: AtomicBool::new(true),
             healthy: AtomicBool::new(true),
@@ -1263,6 +1337,25 @@ impl OutputEventDispatcher {
         let worker = thread::Builder::new()
             .name("solti-output-persistence".to_owned())
             .spawn(move || {
+                let deliver = |event: &TaskOutputEvent| match deliver_output_event(&sink, event) {
+                    PersistenceCallbackOutcome::Delivered => {
+                        saturating_increment(&worker_metrics.delivered);
+                        true
+                    }
+                    PersistenceCallbackOutcome::Panicked => {
+                        worker_metrics.mark_callback_failed();
+                        true
+                    }
+                    PersistenceCallbackOutcome::BoundaryFailed => {
+                        worker_metrics.mark_callback_failed();
+                        false
+                    }
+                };
+                let deliver_lagged = |lagged: OutputLosses| {
+                    lagged
+                        .into_iter()
+                        .all(|(incarnation, loss)| deliver(&lagged_event(incarnation, loss)))
+                };
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     while let Ok(dispatched) = receiver.recv() {
                         #[cfg(test)]
@@ -1272,17 +1365,19 @@ impl OutputEventDispatcher {
                         {
                             panic!("injected output persistence worker panic");
                         }
-                        match deliver_output_event(&sink, &dispatched.event) {
-                            PersistenceCallbackOutcome::Delivered => {
-                                saturating_increment(&worker_metrics.delivered);
-                            }
-                            PersistenceCallbackOutcome::Panicked => {
-                                worker_metrics.mark_callback_failed();
-                            }
-                            PersistenceCallbackOutcome::BoundaryFailed => {
-                                worker_metrics.mark_callback_failed();
-                                return true;
-                            }
+                        let OutputDispatchEvent {
+                            lagged,
+                            event,
+                            permit,
+                        } = dispatched;
+                        if !deliver_lagged(lagged) || !deliver(&event) {
+                            return true;
+                        }
+                        drop(permit);
+                        if let Some((lagged, _permit)) = worker_metrics.take_idle_losses()
+                            && !deliver_lagged(lagged)
+                        {
+                            return true;
                         }
                     }
                     false
@@ -1309,16 +1404,19 @@ impl OutputEventDispatcher {
         })
     }
 
-    /// Attempts one callback-copy admission without waiting for capacity or locks.
+    /// Admits one callback copy without waiting for capacity.
+    ///
+    /// Admission holds the short admission lock. A full queue drops the copy
+    /// and records it as lost for its incarnation; the next admitted copy
+    /// carries every recorded loss, which the worker delivers as `Lagged`
+    /// before it. A closed or unhealthy dispatcher admits nothing again and
+    /// only counts the drop.
     pub(crate) fn try_dispatch(&self, event: TaskOutputEvent) -> bool {
         if !self.metrics.healthy.load(Ordering::Acquire) {
             self.metrics.drop_callback_copy();
             return false;
         }
-        let Some(mut admission) = self.metrics.admission.try_lock() else {
-            self.metrics.drop_callback_copy();
-            return false;
-        };
+        let mut admission = self.metrics.admission.lock();
         if !admission.accepting || !self.metrics.healthy.load(Ordering::Acquire) {
             self.metrics.drop_callback_copy();
             return false;
@@ -1332,12 +1430,14 @@ impl OutputEventDispatcher {
                         .filter(|updated| *updated <= self.metrics.capacity)
                 });
         if admitted.is_err() {
+            admission.lose(event);
             self.metrics.drop_callback_copy();
             return false;
         }
         let dispatched = OutputDispatchEvent {
+            lagged: std::mem::take(&mut admission.lost),
             event,
-            _permit: OutputQueuePermit {
+            permit: OutputQueuePermit {
                 metrics: Arc::clone(&self.metrics),
             },
         };
@@ -1656,6 +1756,20 @@ mod tests {
         }
     }
 
+    struct SteppedRecordingOutputSink {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        events: Mutex<Vec<TaskOutputEvent>>,
+    }
+
+    impl TaskOutputSink for SteppedRecordingOutputSink {
+        fn on_event(&self, event: &TaskOutputEvent) {
+            let _ = self.entered.send(());
+            let _ = self.release.lock().recv();
+            self.events.lock().push(event.clone());
+        }
+    }
+
     struct PanickingFirstOutputSink {
         first: AtomicBool,
         entered: mpsc::SyncSender<()>,
@@ -1703,6 +1817,49 @@ mod tests {
                 started_at: SystemTime::UNIX_EPOCH,
             },
         )
+    }
+
+    fn chunk_event(name: &str, seq: u64, line: &'static [u8]) -> TaskOutputEvent {
+        TaskOutputEvent::new(
+            TaskId::new(name).unwrap(),
+            Uid::new(format!("{name}-uid")).unwrap(),
+            OutputEvent::Chunk(solti_model::OutputChunk {
+                generation: 1,
+                attempt: 1,
+                stream: solti_model::StreamKind::Stdout,
+                seq,
+                ts: SystemTime::UNIX_EPOCH,
+                line: bytes::Bytes::from_static(line),
+                truncated: false,
+            }),
+        )
+    }
+
+    fn describe_output(event: &TaskOutputEvent) -> String {
+        match event.event() {
+            OutputEvent::Chunk(chunk) => format!("{}#{}", event.task(), chunk.seq),
+            OutputEvent::RunStarted { .. } => format!("{}>", event.task()),
+            OutputEvent::Lagged {
+                skipped,
+                skipped_bytes,
+            } => format!("{}!{skipped}:{skipped_bytes}", event.task_uid()),
+            other => format!("{}?{other:?}", event.task()),
+        }
+    }
+
+    fn stepped_output_sink() -> (
+        Arc<SteppedRecordingOutputSink>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sink = Arc::new(SteppedRecordingOutputSink {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            events: Mutex::new(Vec::new()),
+        });
+        (sink, entered_rx, release_tx)
     }
 
     impl TaskStateSink for BlockingStateSink {
@@ -2464,8 +2621,88 @@ mod tests {
         release_tx.send(()).unwrap();
         dispatcher.shutdown().await;
         assert_eq!(dispatcher.status().queued(), 0);
-        assert_eq!(dispatcher.status().delivered(), 2);
+        assert_eq!(dispatcher.status().delivered(), 3);
         assert!(!dispatcher.status().accepting());
+    }
+
+    #[test]
+    fn output_admission_waits_for_a_contended_lock() {
+        let (sink, _entered, release) = stepped_output_sink();
+        drop(release);
+        let handle: TaskOutputSinkHandle = sink.clone();
+        let dispatcher =
+            Arc::new(OutputEventDispatcher::start(handle, NonZeroUsize::new(4).unwrap()).unwrap());
+
+        let held = dispatcher.metrics.admission.lock();
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let contender = {
+            let dispatcher = Arc::clone(&dispatcher);
+            thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                dispatcher.try_dispatch(output_event("contended"))
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the contending publisher must start");
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !contender.is_finished(),
+            "admission must wait for the admission lock instead of dropping"
+        );
+        drop(held);
+        assert!(contender.join().unwrap(), "the contended copy is accepted");
+        assert_eq!(dispatcher.status().dropped(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_output_queue_marks_losses_with_lagged_before_the_next_accepted_copy() {
+        let (sink, entered, release) = stepped_output_sink();
+        let handle: TaskOutputSinkHandle = sink.clone();
+        let dispatcher =
+            OutputEventDispatcher::start(handle, NonZeroUsize::new(2).unwrap()).unwrap();
+        let entered = || {
+            entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("an output callback must start");
+        };
+
+        assert!(dispatcher.try_dispatch(chunk_event("a", 1, b"one")));
+        entered();
+        assert!(dispatcher.try_dispatch(chunk_event("a", 2, b"two")));
+        assert!(!dispatcher.try_dispatch(chunk_event("a", 3, b"three")));
+        assert!(!dispatcher.try_dispatch(output_event("b")));
+        release.send(()).unwrap();
+        entered();
+        assert!(dispatcher.try_dispatch(chunk_event("a", 4, b"four")));
+        drop(release);
+        dispatcher.shutdown().await;
+
+        let seen: Vec<String> = sink.events.lock().iter().map(describe_output).collect();
+        assert_eq!(seen, ["a#1", "a#2", "a-uid!1:5", "b-uid!1:0", "a#4"]);
+        assert_eq!(dispatcher.status().dropped(), 2);
+        assert_eq!(dispatcher.status().delivered(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_losses_are_marked_once_the_queue_drains() {
+        let (sink, entered, release) = stepped_output_sink();
+        let handle: TaskOutputSinkHandle = sink.clone();
+        let dispatcher =
+            OutputEventDispatcher::start(handle, NonZeroUsize::new(1).unwrap()).unwrap();
+
+        assert!(dispatcher.try_dispatch(chunk_event("a", 1, b"one")));
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first output callback must become active");
+        assert!(!dispatcher.try_dispatch(chunk_event("a", 2, b"two")));
+        drop(release);
+        dispatcher.shutdown().await;
+
+        let seen: Vec<String> = sink.events.lock().iter().map(describe_output).collect();
+        assert_eq!(seen, ["a#1", "a-uid!1:3"]);
+        assert_eq!(dispatcher.status().dropped(), 1);
+        assert_eq!(dispatcher.status().delivered(), 2);
     }
 
     #[tokio::test]

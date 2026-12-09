@@ -93,9 +93,11 @@ Checked configuration rejects capacities unable to admit the largest atomic comm
 
 The output dispatcher is independent from state persistence and live output buffering. Its default capacity is 2,048 events, including the active callback.
 
-Runner publication never waits for callback capacity. A full, closed, contended, or unhealthy dispatcher drops the external callback copy. It does not stop the task or remove the independently published live-output copy.
+Runner publication never waits for callback capacity; it only takes a short admission lock. A full, closed, or unhealthy dispatcher drops the external callback copy. It does not stop the task or remove the independently published live-output copy.
 
-Output sink loss is reported through `TaskOutputSinkStatus::dropped()`, not through a replay protocol. A live subscriber's `Lagged` event describes that subscriber's live-channel gap; it does not acknowledge or enumerate output-sink losses.
+A copy dropped because the queue is full is counted for its task incarnation, by events and line bytes. The sink then receives an `OutputEvent::Lagged` with those counts for that incarnation, before the next copy it receives or as soon as the queue drains. The output is not replayed. A closed or unhealthy dispatcher accepts nothing again, so its drops show only in `TaskOutputSinkStatus::dropped()`.
+
+A live subscriber's `Lagged` event describes that subscriber's live-channel gap. It is separate from the sink's `Lagged`, which describes only copies the sink's queue dropped.
 
 The output queue has an event-count admission bound. It is not included in `OutputConfig`'s aggregate live-ring payload budget. See [output and history](output-and-history.md) for truncation and live retention.
 
@@ -109,9 +111,9 @@ Use `SupervisorApi::state_persistence_status()` and `output_persistence_status()
 | `healthy` | No callback or worker panic has been observed. False is sticky. |
 | `queued`, `capacity` | Outstanding accepted ownership and its hard count bound. State includes pre-write reservations; output includes buffered and active callbacks. |
 | State `queued_bytes`, `byte_capacity` | Reserved or retained state-event payload and its bound. |
-| `delivered` | Callbacks that returned normally, not independently verified storage success. |
+| `delivered` | Callbacks that returned normally, not independently verified storage success. Output counts `Lagged` deliveries too. |
 | `failed` | Callbacks that panicked. |
-| Output `dropped` | Callback copies rejected by admission. |
+| Output `dropped` | Callback copies rejected by admission. Copies a full queue rejected also reach the sink as `Lagged`. |
 
 A callback panic has ambiguous side effects and is not retried.
 

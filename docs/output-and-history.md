@@ -25,7 +25,7 @@ Task status, attempt history, and output answer different questions. None is a s
 | `query_task_runs` | Attempt records, including older generations. | Bounded in-memory history and snapshot pagination. |
 | `subscribe_output` | Newly published chunks and lifecycle markers. | Live-only, bounded, best-effort. No historical replay. |
 | `TaskStateSink` | Committed Task and TaskRun changes. | Bounded, ordered state-event dispatch with admission backpressure. |
-| `TaskOutputSink` | Output events with task name and exact UID. | Separate bounded best-effort callback copies. |
+| `TaskOutputSink` | Output events with task name and exact UID. | Separate bounded best-effort callback copies. Copies a full queue drops arrive as `Lagged`. |
 
 The sink contracts are described in [persistence](persistence.md). Installing an output sink does not turn a live subscription into a replayable log.
 

@@ -590,9 +590,12 @@ Polling `SupervisorApi::shutdown()` on the state callback worker panics before s
 A state callback must not wait for another thread that calls shutdown; that cycle can deadlock.
 Output events use a separate bounded dispatcher and dedicated worker.
 Its default hard bound is 2048 accepted `TaskOutputEvent` values, including the active callback.
-Runner publication attempts callback-copy admission without waiting for capacity.
-A full, closed, contended, or unhealthy dispatcher drops only that callback copy.
+Runner publication attempts callback-copy admission without waiting for capacity;
+it only takes a short admission lock.
+A full, closed, or unhealthy dispatcher drops only that callback copy.
 Task execution and the live output ring continue.
+A copy the full queue drops reaches the sink as `OutputEvent::Lagged` for its
+task incarnation, before the next copy the sink receives or once the queue drains.
 Both callback types and their sink destructors must eventually return so
 shutdown can drain accepted events:
 
@@ -643,6 +646,7 @@ Run retention does not emit delete events.
 Each event carries the task name and UID.
 A late event from a deleted task cannot be confused with a recreated task using the same name.
 Subscriber-local `Lagged` notifications are not persisted.
+The sink receives its own `Lagged` only for copies its full queue dropped.
 Live broadcast happens before output callback-copy admission.
 An output callback panic is caught and logged, is not retried, marks health false, and closes new admission.
 The worker continues draining events accepted before an ordinary callback panic.
