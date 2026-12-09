@@ -11,11 +11,16 @@
 //!
 //! Capacity and batches count each record's encoded length, so empty lines and
 //! per-record fields count too. A dropped record is reported in a `Lagged`
-//! record by events and by the line bytes it carried. [`split_upload`] keeps an
-//! `UploadLogs` request within [`MAX_UPLOAD_BYTES`]; a record too large for a
-//! request alone is dropped on arrival.
+//! record by events and by the line bytes it carried. A `Lagged` event from the
+//! core output sink, which marks copies its full queue dropped, is kept and
+//! uploaded like any other record. [`split_upload`] keeps an `UploadLogs`
+//! request within [`MAX_UPLOAD_BYTES`]; a record too large for a request alone
+//! is dropped on arrival.
+//!
+//! The buffer counts its queued records per incarnation, so a batch finds the
+//! losses of incarnations with nothing queued without scanning the queue.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use prost::Message;
@@ -38,6 +43,7 @@ struct Entry {
 struct LogState {
     queue: VecDeque<Entry>,
     bytes: usize,
+    queued: HashMap<Key, usize>,
     lost: BTreeMap<Key, (u64, u64)>,
     managed: HashSet<Key>,
     unmanaged: HashSet<Key>,
@@ -114,12 +120,35 @@ pub(crate) fn split_upload(request: &mut UploadLogsRequest) -> Vec<LogRecord> {
 }
 
 impl LogState {
-    fn evict_front(&mut self) {
-        let Some(entry) = self.queue.pop_front() else {
-            return;
-        };
+    fn push_back(&mut self, entry: Entry) {
+        self.bytes += entry.size;
+        *self.queued.entry(record_key(&entry.record)).or_default() += 1;
+        self.queue.push_back(entry);
+    }
+
+    fn push_front(&mut self, entry: Entry) {
+        self.bytes += entry.size;
+        *self.queued.entry(record_key(&entry.record)).or_default() += 1;
+        self.queue.push_front(entry);
+    }
+
+    fn pop_front(&mut self) -> Option<Entry> {
+        let entry = self.queue.pop_front()?;
         self.bytes -= entry.size;
-        self.lose(&entry.record);
+        let key = record_key(&entry.record);
+        if let Some(count) = self.queued.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                self.queued.remove(&key);
+            }
+        }
+        Some(entry)
+    }
+
+    fn evict_front(&mut self) {
+        if let Some(entry) = self.pop_front() {
+            self.lose(&entry.record);
+        }
     }
 
     fn lose(&mut self, record: &LogRecord) {
@@ -149,6 +178,7 @@ impl LogBuffer {
             state: Mutex::new(LogState {
                 queue: VecDeque::new(),
                 bytes: 0,
+                queued: HashMap::new(),
                 lost: BTreeMap::new(),
                 managed: HashSet::new(),
                 unmanaged: HashSet::new(),
@@ -193,16 +223,14 @@ impl LogBuffer {
                 state.lost.remove(&key);
                 out.push(lagged);
             }
-            if let Some(entry) = state.queue.pop_front() {
-                state.bytes -= entry.size;
+            if let Some(entry) = state.pop_front() {
                 out.push(entry.record);
             }
         }
-        let queued: HashSet<Key> = state.queue.iter().map(|e| record_key(&e.record)).collect();
         let orphans: Vec<Key> = state
             .lost
             .keys()
-            .filter(|key| !queued.contains(*key))
+            .filter(|key| !state.queued.contains_key(*key))
             .cloned()
             .collect();
         for key in orphans {
@@ -229,8 +257,7 @@ impl LogBuffer {
             let mut state = self.lock();
             for record in records.into_iter().rev() {
                 let size = record_size(&record);
-                state.bytes += size;
-                state.queue.push_front(Entry { record, size });
+                state.push_front(Entry { record, size });
             }
             state.trim(self.capacity);
         }
@@ -297,8 +324,7 @@ impl LogBuffer {
                 while state.bytes + size > self.capacity && !state.queue.is_empty() {
                     state.evict_front();
                 }
-                state.bytes += size;
-                state.queue.push_back(Entry { record, size });
+                state.push_back(Entry { record, size });
             }
         }
         self.notify.notify_waiters();
@@ -311,6 +337,7 @@ impl LogBuffer {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::time::{Duration, SystemTime};
 
     use solti_model::{OutputChunk, StreamKind};
@@ -619,6 +646,62 @@ mod tests {
             tags(&buffer.take(usize::MAX)),
             [format!("a/u1!1:{MAX_UPLOAD_BYTES}")]
         );
+    }
+
+    fn assert_counts_match_queue(buffer: &LogBuffer) {
+        let state = buffer.lock();
+        let mut expected: HashMap<Key, usize> = HashMap::new();
+        for entry in &state.queue {
+            *expected.entry(record_key(&entry.record)).or_default() += 1;
+        }
+        assert_eq!(state.queued, expected);
+    }
+
+    #[test]
+    fn queued_counts_follow_the_queue() {
+        let unit = chunk_size(LINE);
+        let buffer = LogBuffer::new(4 * unit);
+        push_to(&buffer, "a", "u1", 1);
+        push_to(&buffer, "b", "u1", 1);
+        push_to(&buffer, "a", "u2", 1);
+        assert_counts_match_queue(&buffer);
+        let taken = buffer.take(unit);
+        assert_eq!(tags(&taken), ["a/u1#1"]);
+        assert_counts_match_queue(&buffer);
+        push_to(&buffer, "b", "u1", 2);
+        push_to(&buffer, "b", "u1", 3);
+        assert_counts_match_queue(&buffer);
+        push_to(&buffer, "b", "u1", 4);
+        assert_counts_match_queue(&buffer);
+        buffer.put_back(taken);
+        assert_counts_match_queue(&buffer);
+        assert_eq!(
+            tags(&buffer.take(usize::MAX)),
+            [
+                "a/u2#1",
+                "b/u1!1:100",
+                "b/u1#2",
+                "b/u1#3",
+                "b/u1#4",
+                "a/u1!1:100"
+            ]
+        );
+        assert!(buffer.lock().queued.is_empty());
+    }
+
+    #[test]
+    fn core_lagged_is_uploaded_as_a_lagged_record() {
+        let buffer = tracked(10 * chunk_size(LINE));
+        buffer.push(
+            &id("a"),
+            &uid(),
+            OutputEvent::Lagged {
+                skipped: 3,
+                skipped_bytes: 30,
+            },
+        );
+        feed(&buffer, 1);
+        assert_eq!(tags(&buffer.take(usize::MAX)), ["a/u1!3:30", "a/u1#1"]);
     }
 
     #[test]

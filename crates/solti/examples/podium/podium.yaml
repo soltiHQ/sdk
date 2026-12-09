@@ -1,9 +1,12 @@
 # Local Podium + SDK agent_podium walkthrough.
 # Run from the sibling Podium checkout; supply SOLTI_AUTH_JWT_SECRET externally.
 # Agents connect to the gRPC listener; plaintext on loopback for this example.
+# Agents send no token: agent authentication is off, and Podium warns about it at start.
 http:
   addr: 127.0.0.1:9080
 grpc:
   addr: 127.0.0.1:50061
 cluster:
   backend: memory
+agent_auth:
+  require: false

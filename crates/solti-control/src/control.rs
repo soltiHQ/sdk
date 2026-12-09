@@ -21,13 +21,15 @@
 //! `Unavailable` or `ResourceExhausted` with `RetryInfo` logs at debug.
 //!
 //! The first Poll the control plane answers, and the first after a failed
-//! Poll, logs "registered with the control plane". An attempt that only waits
-//! out a hold sends nothing, so it never counts.
+//! Poll, logs "registered with the control plane" and makes the next report
+//! full. An attempt that only waits out a hold sends nothing, so it never
+//! counts.
 //!
 //! Report attempts send nothing before the first desired state is applied.
-//! A newly applied revision is always reported; a new store or a purge of
-//! orphans makes that report full. A report that is never confirmed sent goes
-//! back to the buffer, even when its attempt is dropped.
+//! Every applied desired state makes the next report full, so the control plane
+//! checks every task against the new revision at once. A report that is never
+//! confirmed sent goes back to the buffer, even when its attempt is dropped,
+//! and the next report is full.
 //!
 //! An UploadLogs request is at most 1 MiB encoded; the records cut off go
 //! first in the next one.
@@ -82,7 +84,8 @@ const HOLD_STEP: Duration = Duration::from_millis(MAX_ATTEMPT_WAIT_MS);
 ///
 /// Create it before the supervisor, install [`Self::state_sink`] and
 /// [`Self::output_sink`] in the supervisor builder, then [`Self::start`] it
-/// with the built supervisor.
+/// with the built supervisor. The example's `https://` endpoint needs the
+/// `tls` feature.
 ///
 /// ```rust,no_run
 /// use std::sync::Arc;
@@ -304,6 +307,7 @@ impl Shared {
                         revision = response.revision,
                         "registered with the control plane"
                     );
+                    self.reports.mark_full();
                 }
                 response
             }
@@ -331,14 +335,7 @@ impl Shared {
             .reconciler
             .apply(&api, &response.store_id, response.revision, desired)
             .await;
-        let new_store = state
-            .applied
-            .as_ref()
-            .is_none_or(|previous| previous.store_id != applied.store_id);
-        if new_store || applied.purged_orphans {
-            self.reports.mark_full();
-        }
-        self.reports.mark_changed();
+        self.reports.mark_full();
         debug!(
             event = "control.applied",
             store_id = %applied.store_id,

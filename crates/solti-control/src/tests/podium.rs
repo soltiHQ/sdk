@@ -191,23 +191,16 @@ async fn report_after_reconnect_is_full() {
     let server = Server::start(HOLD, None).await;
     server
         .podium
-        .set_desired("s1", 1, vec![echo("s1", "echo", "hello")], false);
+        .set_desired("s1", 1, vec![desired("s1", "echo", 60_000, true, 0)], false);
     let api = agent(&server, |config| config).await;
+    wait_for_phase(&api, "echo", TaskPhase::Running).await;
     eventually("the first full Report", || {
         accepted_report(&server, |report| report.full)
     })
     .await;
 
     let first = server.podium.fail_next_reports(3);
-    server.podium.set_desired(
-        "s1",
-        2,
-        vec![
-            echo("s1", "echo", "hello"),
-            desired("s1", "next", 60_000, false, 0),
-        ],
-        false,
-    );
+    api.cancel_task(&id("echo")).await.expect("cancel echo");
     let reports = eventually("3 refused Reports and an accepted one", || {
         server.podium.inspect(|state| {
             let after: Vec<_> = state.reports.iter().skip(first).cloned().collect();
@@ -387,7 +380,7 @@ async fn store_change_forces_full_report() {
 }
 
 #[tokio::test]
-async fn revision_without_task_changes_is_reported() {
+async fn new_revision_is_reported_in_full() {
     let server = Server::start(HOLD, None).await;
     let tasks = || vec![desired("s1", "echo", 60_000, true, 0)];
     server.podium.set_desired("s1", 1, tasks(), false);
@@ -403,7 +396,46 @@ async fn revision_without_task_changes_is_reported() {
         accepted_report(&server, |report| report.applied_revision == 2)
     })
     .await;
-    assert!(!report.full);
+    assert!(report.full, "the first Report of a new revision is full");
+    assert!(report.tasks.iter().any(|task| task.name == "echo"));
+
+    api.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn report_after_a_failed_poll_is_full() {
+    let server = Server::start(Duration::from_millis(200), None).await;
+    server
+        .podium
+        .set_desired("s1", 1, vec![desired("s1", "echo", 60_000, true, 0)], false);
+    let api = agent(&server, |config| config).await;
+    wait_for_phase(&api, "echo", TaskPhase::Running).await;
+    eventually("a full Report", || {
+        accepted_report(&server, |report| report.full)
+    })
+    .await;
+
+    server.podium.fail_next_poll(Duration::from_millis(100));
+    let refused = eventually("the refused Poll", || {
+        server.podium.inspect(|state| {
+            state
+                .polls
+                .iter()
+                .find(|call| !call.accepted)
+                .map(|call| call.at)
+        })
+    })
+    .await;
+    eventually("a full Report after the refused Poll", || {
+        server.podium.inspect(|state| {
+            state
+                .reports
+                .iter()
+                .any(|call| call.accepted && call.at > refused && call.message.full)
+                .then_some(())
+        })
+    })
+    .await;
 
     api.shutdown().await.expect("shutdown");
 }

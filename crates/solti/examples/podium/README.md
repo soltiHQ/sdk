@@ -27,12 +27,17 @@ In the first terminal:
 
 ```sh
 cd podium
+task prepare
 GIT_OPTIONAL_LOCKS=0 GOMAXPROCS=2 go build -buildvcs=false -p=2 \
   -o /tmp/solti-podium-example ./cmd
 export SOLTI_AUTH_JWT_SECRET="$(openssl rand -hex 32)"
 /tmp/solti-podium-example \
   --config ../sdk/crates/solti/examples/podium/podium.yaml
 ```
+
+`task prepare` generates Podium's Go bindings and UI templates and fetches its
+UI assets, which a fresh checkout lacks; it needs Task and Docker, as Podium's
+README describes.
 
 Open <http://127.0.0.1:9080>. Sign in as `admin` with the password that Podium
 logs once, at WARN with the prefix `ephemeral mode:`, at every start: the memory
@@ -47,8 +52,11 @@ instance.
 | Podium gRPC, where agents connect | `127.0.0.1:50061` |
 
 This configuration uses `cluster.backend: memory`: Podium keeps its state in
-memory and loses it, specifications and history included, when it stops. It binds
-to loopback and uses plaintext agent transport without a token; it is a local
+memory and loses it, specifications, history and stored output included, when it
+stops. It binds to loopback and turns agent authentication off
+(`agent_auth.require: false`), so the agent connects over plaintext without a
+token. Podium warns at every start that any host that reaches its gRPC listener
+can register agents; on loopback that is only this machine. It is a local
 example, not a network deployment configuration.
 
 ## Start the SDK agent
@@ -125,16 +133,16 @@ placement preview, then click **Deploy** and confirm. Placement should select
 this agent's `default` runner. The agent receives the deployed task on its next Poll.
 
 Open the agent page, find slot `podium-example`, and expand **Task details and
-run history**. Open **Live logs** while the demo is still running. The drawer
-shows arriving stdout/stderr; it does not replay output emitted before you
-subscribed. After completion, inspect the terminal phase, run history, and exit
-code. An exit code may be unreported even for a successful attempt; absence
-alone does not indicate failure. A synced rollout confirms delivery of desired
-state, not successful execution.
+run history**. Open **Live logs**: the drawer shows the output Podium stored for
+the task, which the agent uploads about every second, and follows new lines
+while the demo runs. After completion, inspect the terminal phase, run history,
+and exit code. An exit code may be unreported even for a successful attempt;
+absence alone does not indicate failure. A synced rollout confirms delivery of
+desired state, not successful execution.
 
-**History** can retain observed terminal attempts after Podium's collector sees
-them. Collection is best effort; it is not a complete durable log of every run,
-and it does not retain live output.
+**History** keeps the finished attempts the agent reports, within Podium's
+history limits; it is not a complete durable log of every run. Podium keeps the
+uploaded output separately, within its log limits.
 
 To run the demo again, edit its runtime timeout from `60000` to `61000`, save,
 and deploy. This changes the desired runtime generation. Deploying an unchanged,
@@ -165,7 +173,7 @@ its declared check rejects.
 | `SOLTI_PODIUM` | `http://127.0.0.1:50061` | Podium gRPC endpoint, `http://` or `https://`, without a path |
 | `SOLTI_AGENT_ID` | `podium-example-agent` | Agent identity and printed spec's explicit target |
 | `SOLTI_AGENT_NAME` | `Podium example agent` | Name displayed in Podium |
-| `SOLTI_AGENT_TOKEN` | unset | Optional bearer token; sent over plaintext only because the example allows it for loopback |
+| `SOLTI_AGENT_TOKEN` | unset | Optional bearer token. This walkthrough's Podium checks no token; one with `agent_auth.require: true` enrolls the token on first use. Sent over plaintext only because the example allows it for loopback |
 | `RUST_LOG` | `info` | Filter of the agent's stderr log, an `EnvFilter` expression such as `debug` or `info,solti_control=debug` |
 
 Apply the same custom `SOLTI_AGENT_ID` when printing the request and running the
@@ -183,12 +191,21 @@ start begins empty with a new administrator password.
 ## Troubleshooting
 
 - **Agent missing:** use the gRPC endpoint `http://127.0.0.1:50061`, while
-  `9080` serves the browser UI. Failed calls are retried with backoff; run the
-  agent with `RUST_LOG=info,solti_control=debug` to see them.
+  `9080` serves the browser UI. Failed calls are retried with backoff, and each
+  one logs a warning with its gRPC code on the agent's stderr, such as
+  `Unauthenticated` when Podium refuses the agent or `Unavailable` when the
+  agent cannot connect. A refusal that carries a retry delay logs at debug only;
+  `RUST_LOG=info,solti_control=debug` shows it. The first answered Poll logs
+  `registered with the control plane`.
+- **`Unauthenticated` on every Poll:** this Podium checks agent tokens. Start it
+  with the example `podium.yaml`, which sets `agent_auth.require: false`, or set
+  `SOLTI_AGENT_TOKEN` for the agent.
 - **Address already in use:** choose unused ports in the YAML and a matching
   `SOLTI_PODIUM`. Leave unrelated services running.
-- **Logs are empty after completion:** output is live-only. Open the drawer while
-  the child runs; use a changed runtime generation for another execution.
+- **Logs are empty:** the agent uploads output about every second, and Podium
+  keeps it within its log limits. Check the agent's stderr for warnings about
+  `upload_logs`. A Podium restart loses the output stored before it, with the
+  rest of its memory state.
 - **No admin password in the log:** the password is logged at WARN with the
   prefix `ephemeral mode:` at each start. Search the log of the current run.
 - **The workload type is missing or has no schema:** the schema arrives in a

@@ -55,7 +55,7 @@
 //! | Native containerd 2.x        | `exec-containerd`       |
 //! | Seccomp host process filter  | `exec-seccomp`          |
 //! | Podium control-plane client  | `control`               |
-//! | Control client custom TLS    | `control-tls`           |
+//! | Control client over HTTPS    | `control-tls`           |
 //! | Logging integrations         | `observe-*`             |
 //! | Prometheus integrations      | `prometheus-*`          |
 //! | Shared TLS types             | `tls`                   |
@@ -67,7 +67,8 @@
 //! `exec-containerd` adds the native containerd 2.x adapter.
 //!
 //! `control` exposes the pull client of the Podium control plane and enables `core`.
-//! Add `control-tls` when the client needs custom TLS roots.
+//! Add `control-tls` for any `https://` endpoint, with platform or custom TLS roots;
+//! `control` alone connects to plaintext `http://` endpoints only.
 //! The agent opens every connection and listens on no control port.
 //!
 //! `model` exposes runtime model types without JSON Schema dependencies.

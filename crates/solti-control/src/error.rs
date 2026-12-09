@@ -1,6 +1,6 @@
 //! # Control errors
 //!
-//! [`ControlError`] describes configuration, transport, and protocol failures.
+//! [`ControlError`] describes configuration, manifest, call, and supervisor failures.
 
 use thiserror::Error;
 
@@ -16,10 +16,6 @@ pub enum ControlError {
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
 
-    /// The gRPC channel could not connect.
-    #[error("failed to connect to control plane: {0}")]
-    Transport(#[from] tonic::transport::Error),
-
     /// The control plane returned a non-OK gRPC status.
     #[error("grpc call failed: {0}")]
     Status(Box<tonic::Status>),
@@ -27,8 +23,4 @@ pub enum ControlError {
     /// The local supervisor failed.
     #[error("core error: {0}")]
     Core(#[from] solti_core::CoreError),
-
-    /// The client was stopped.
-    #[error("control client stopped")]
-    Stopped,
 }

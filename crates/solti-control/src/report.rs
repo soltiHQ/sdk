@@ -3,6 +3,11 @@
 //! [`ReportBuffer`] collects task state changes from the core state sink and
 //! builds `ReportRequest` batches and full snapshots for the control plane.
 //! The sink side only takes a short lock; snapshots are read by [`ReportBuffer::build`].
+//!
+//! A desired task the agent refused is reported as its apply error, never as
+//! the status of an older incarnation still running under its name: every
+//! report that names it carries the apply error. The whole set of refusals goes
+//! out when it changed and in every full report.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -33,7 +38,6 @@ struct ReportState {
     reported_failures: BTreeMap<String, String>,
     last_full: Option<Instant>,
     need_full: bool,
-    need_report: bool,
 }
 
 /// What one [`ReportBuffer::build`] took out of the buffer.
@@ -125,19 +129,13 @@ impl ReportBuffer {
                 reported_failures: BTreeMap::new(),
                 last_full: None,
                 need_full: true,
-                need_report: false,
             }),
         })
     }
 
+    /// Makes the next [`Self::build`] a full report.
     pub(crate) fn mark_full(&self) {
         self.lock().need_full = true;
-    }
-
-    /// Makes the next [`Self::build`] report the applied revision even when no
-    /// task changed.
-    pub(crate) fn mark_changed(&self) {
-        self.lock().need_report = true;
     }
 
     pub(crate) fn build(
@@ -148,7 +146,7 @@ impl ReportBuffer {
         now: Instant,
         full_every: Duration,
     ) -> Option<(ReportRequest, Pending)> {
-        let (taken, revision) = {
+        let taken = {
             let mut state = self.lock();
             let full = state.need_full
                 || state
@@ -160,13 +158,12 @@ impl ReportBuffer {
                 state.reported_failures.clear();
             }
             state.need_full = false;
-            let taken = Taken {
+            Taken {
                 changed: std::mem::take(&mut state.changed),
                 runs: state.runs.drain(..).collect(),
                 failures: report_failures.then(|| failures.clone()),
                 full_at: full.then_some(now),
-            };
-            (taken, std::mem::take(&mut state.need_report))
+            }
         };
 
         let store = applied.store_id.as_str();
@@ -204,14 +201,16 @@ impl ReportBuffer {
                 }
             }
         }
+        for task in &mut tasks {
+            if let Some(message) = failures.get(&task.name) {
+                *task = apply_error_report(std::mem::take(&mut task.name), message);
+            }
+        }
         if let Some(failures) = &taken.failures {
             for (name, message) in failures {
-                tasks.retain(|task| task.name != *name);
-                tasks.push(TaskReport {
-                    name: name.clone(),
-                    apply_error: message.clone(),
-                    ..TaskReport::default()
-                });
+                if !tasks.iter().any(|task| task.name == *name) {
+                    tasks.push(apply_error_report(name.clone(), message));
+                }
             }
         }
         let runs: Vec<RunReport> = taken
@@ -231,7 +230,7 @@ impl ReportBuffer {
             .collect();
 
         let full = taken.full_at.is_some();
-        if !full && !revision && tasks.is_empty() && runs.is_empty() {
+        if !full && tasks.is_empty() && runs.is_empty() {
             return None;
         }
         let request = ReportRequest {
@@ -300,6 +299,14 @@ fn task_report(task: &Task) -> Option<TaskReport> {
             tracing::warn!(task = %task.name(), %error, "task status not reported");
             None
         }
+    }
+}
+
+fn apply_error_report(name: String, message: &str) -> TaskReport {
+    TaskReport {
+        name,
+        apply_error: message.to_owned(),
+        ..TaskReport::default()
     }
 }
 
@@ -620,25 +627,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn applied_revision_is_reported_without_changes() {
+    async fn marked_full_report_is_sent_without_changes() {
         let api = supervisor().await;
+        seed(&api, Some("s1"), "a", 60_000).await;
         let now = Instant::now();
         let buffer = primed(&api, now);
         assert!(build(&buffer, &api, now).is_none());
 
-        buffer.mark_changed();
+        buffer.mark_full();
         let (request, pending) = build(&buffer, &api, now).unwrap();
-        assert!(!request.full);
-        assert!(request.tasks.is_empty());
+        assert!(request.full);
         assert_eq!(request.applied_revision, 7);
+        assert!(request.tasks.iter().any(|task| task.name == "a"));
         buffer.sent(pending);
         assert!(build(&buffer, &api, now).is_none());
-
-        buffer.mark_changed();
-        let (_, pending) = build(&buffer, &api, now).unwrap();
-        buffer.failed(pending);
-        let (request, _) = build(&buffer, &api, now).unwrap();
-        assert!(request.full);
     }
 
     #[tokio::test]
@@ -666,6 +668,44 @@ mod tests {
             .unwrap();
         assert!(!request.full);
         assert_eq!(request.tasks[0].apply_error, "other");
+    }
+
+    #[tokio::test]
+    async fn refused_update_is_reported_as_its_apply_error_in_every_report() {
+        let api = supervisor().await;
+        let running = seed(&api, Some("s1"), "a", 60_000).await;
+        let buffer = ReportBuffer::new(1_000);
+        let failures: BTreeMap<String, String> = [("a".to_owned(), "no runner".to_owned())].into();
+        let now = Instant::now();
+        let (request, pending) = buffer
+            .build(&api, &applied(), &failures, now, FULL_EVERY)
+            .unwrap();
+        assert!(request.full);
+        assert_eq!(
+            request
+                .tasks
+                .iter()
+                .find(|t| t.name == "a")
+                .unwrap()
+                .apply_error,
+            "no runner"
+        );
+        buffer.sent(pending);
+
+        for change in [created(&running), deleted(&running)] {
+            buffer.on_event(&change);
+            let (request, pending) = buffer
+                .build(&api, &applied(), &failures, now, FULL_EVERY)
+                .unwrap();
+            assert!(!request.full);
+            assert_eq!(request.tasks.len(), 1);
+            let a = &request.tasks[0];
+            assert_eq!(a.name, "a");
+            assert_eq!(a.apply_error, "no runner");
+            assert!(a.status.is_none());
+            assert!(!a.deleted);
+            buffer.sent(pending);
+        }
     }
 
     #[tokio::test]

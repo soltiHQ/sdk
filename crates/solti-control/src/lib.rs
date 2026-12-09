@@ -15,6 +15,8 @@
 //!
 //! Use [`managed_by_value`] and [`store_of`] to mark and recognize tasks owned by a Podium store.
 //!
+//! The example connects to an `https://` endpoint, which needs the `tls` feature.
+//!
 //! ```rust,no_run
 //! use std::sync::Arc;
 //!
@@ -52,11 +54,13 @@
 //! - Tasks labeled [`MANAGED_BY_LABEL`] by the agent's Podium store are reconciled;
 //!   tasks without the label are never touched.
 //!   Tasks of another store are orphans, kept until Podium sends `purge_orphans`.
-//! - Reports go out about every second when something changed, in full every 5 minutes
-//!   and after start, reconnect or a store change.
+//! - Reports go out about every second when something changed. They are full every
+//!   5 minutes, after start, after the first answered Poll that follows a failed one,
+//!   after a failed Report, and after every applied desired state.
 //! - Logs flush about every second or at 256 KiB. The buffer budget is 8 MiB of encoded
 //!   records; the oldest records are dropped first and reported as lagged.
-//!   One upload is at most 1 MiB.
+//!   Output the supervisor's output sink drops when its queue is full arrives as lagged
+//!   too. One upload is at most 1 MiB.
 //! - Every failed call is retried with backoff and honors `RetryInfo`.
 //!
 //! ## Credential Transport
@@ -67,11 +71,13 @@
 //!
 //! ## Features
 //!
-//! | Feature | Extension                       |
-//! |---------|---------------------------------|
-//! | `tls`   | Custom TLS roots for the client |
+//! | Feature | Extension                                            |
+//! |---------|------------------------------------------------------|
+//! | `tls`   | HTTPS endpoints, with platform roots or custom roots |
 //!
-//! No feature is enabled by default.
+//! No feature is enabled by default. Any `https://` endpoint needs `tls`, with or
+//! without custom roots; without it [`Control::new`] refuses the endpoint with
+//! [`ControlError::InvalidConfig`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

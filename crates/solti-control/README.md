@@ -46,6 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The example connects to an `https://` endpoint, which needs the `tls` feature.
 The agent opens every connection and listens on no port.
 A bearer token requires an HTTPS endpoint unless `allow_insecure_token_transport` is set.
 Tasks labeled by the agent's Podium store are reconciled; unlabeled tasks are never touched;
@@ -53,8 +54,10 @@ tasks of another store are kept as orphans until Podium sends `purge_orphans`.
 
 ## Features
 
-| Feature | Extension                       |
-|---------|---------------------------------|
-| `tls`   | Custom TLS roots for the client |
+| Feature | Extension                                            |
+|---------|------------------------------------------------------|
+| `tls`   | HTTPS endpoints, with platform roots or custom roots |
 
 No feature is enabled by default.
+Any `https://` endpoint needs `tls`, with or without custom roots;
+without it `Control::new` refuses the endpoint with `InvalidConfig`.

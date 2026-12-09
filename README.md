@@ -333,7 +333,7 @@ The token authenticates the agent to Podium.
 The SDK does not provide users, tenants, RBAC rules, policy storage, secret rotation, or secret persistence.
 
 `solti-tls` separates server identity, client identity, and trust roots.
-`control-tls` lets the control client use platform roots or custom roots through `ClientTlsConfig`.
+`control-tls` lets the control client connect to `https://` endpoints, with platform roots or custom roots through `ClientTlsConfig`; any `https://` endpoint needs it.
 The agent authenticates by token only, so a client identity is refused.
 
 ## Execution backends and platform limits

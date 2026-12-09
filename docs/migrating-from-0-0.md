@@ -71,7 +71,8 @@ async fn connect(router: RunnerRouter) -> Result<Arc<SupervisorApi>, Box<dyn std
 
 The endpoint is Podium's gRPC address, not a discovery URL, and there is no advertised agent endpoint.
 The settings that had a discovery equivalent keep their meaning: identity, name, metadata, capabilities, token, TLS roots, connect timeout.
-`ControlConfigBuilder` replaces the heartbeat interval with `report_interval_ms` and `full_report_interval_ms`, and adds `log_flush_interval_ms`, `log_flush_bytes` and `log_buffer_bytes`.
+There is no heartbeat interval: Podium sees the agent alive by its Polls, each held on the server for up to 25 seconds, so liveness follows the Poll cadence.
+`ControlConfigBuilder` adds `report_interval_ms` and `full_report_interval_ms`, which set how often task state is reported, and `log_flush_interval_ms`, `log_flush_bytes` and `log_buffer_bytes` for log upload.
 The embedded tasks are named `solti-control-poll`, `solti-control-report` and `solti-control-logs`.
 
 ## Feature changes

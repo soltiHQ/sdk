@@ -157,7 +157,8 @@ fn store_of_task(labels: &Labels) -> Option<String> {
 
 ## Reconcile and orphaned tasks
 
-Each Poll carries the desired set and the store it belongs to.
+Each Poll carries the store and revision the agent applied last.
+Podium answers with the desired set and its store only when the store or the revision moved past them; otherwise the answer carries no set and the agent keeps what it applied.
 The client reconciles only tasks labeled by the agent's current Podium store: it creates, updates and deletes them to match the set.
 Tasks without the label are never touched, so tasks the application runs itself stay under its own control.
 Tasks labeled by another store are orphans.
@@ -169,15 +170,18 @@ Poll holds on the server for up to 25 seconds ([`POLL_WAIT_MS`](../crates/solti-
 | Stream | When it is sent | Bounds |
 |--------|-----------------|--------|
 | Report (changes) | About every second, when a task state changed | `report_interval_ms`, at most 60 s |
-| Report (full) | Every 5 minutes, and after start, reconnect or a store change | `full_report_interval_ms` |
+| Report (full) | Every 5 minutes; after start; after the first answered Poll that follows a failed one; after a failed Report; after every applied desired state | `full_report_interval_ms` |
 | Logs | About every second, or when 256 KiB are buffered | `log_flush_interval_ms` at most 60 s; `log_flush_bytes` |
 
 Reports start after the first desired state is applied.
 A report that was never confirmed goes back to the buffer.
+A full report after every applied desired state lets Podium check every task against the new revision at once.
+A desired task the agent refused is reported with its apply error in every report that names it, never with the status of an older incarnation still running under that name.
 
 Logs come from the supervisor's output sink.
 The buffer holds at most 8 MiB, measured by encoded record size (`log_buffer_bytes`).
 When it is full, the oldest records are dropped first, and the loss is reported to Podium as `Lagged`.
+Output the supervisor's output sink drops when its own queue is full reaches the buffer as `Lagged` too, and is uploaded the same way.
 One upload is at most 1 MiB encoded; records cut off go first in the next one.
 
 Tune the intervals through the builder:
