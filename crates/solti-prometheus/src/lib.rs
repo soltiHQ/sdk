@@ -1,108 +1,75 @@
-//! # solti-prometheus
-//!
-//! `solti-prometheus` connects Solti metrics contracts to one Prometheus [`Registry`].
-//! It does not define those contracts.
-//! Each adapter implements a trait from the crate that owns the observed behavior.
-//!
-//! All integrations are disabled by default.
-//! [`Registry`], [`Error`], and [`register_build_info`] are always available.
-//!
-//! ## Data Flow
-//!
-//! ```text
-//! solti-runner ─────► PrometheusRunnerMetrics ───────────┐
-//! Taskvisor events ─► PrometheusTaskvisorSubscriber ─────┤
-//! solti-core state ─► PrometheusCoreStateCollector ──────┤
-//! build / process ──► registration functions ────────────┤
-//!                                                        ▼
-//!                                               shared Registry
-//!                                                        ▼
-//!                                                   GET /metrics
-//! ```
-//!
-//! ## Choose an Integration
-//!
-//! | Feature                | Input              | Public API                       |
-//! |------------------------|--------------------|----------------------------------|
-//! | `process`              | Current process    | `register_process_collector`     |
-//! | `runner`               | Runner metrics     | `PrometheusRunnerMetrics`        |
-//! | `server`               | Shared registry    | `server`, `server_with_config`   |
-//! | `state`                | `TaskState`        | `PrometheusCoreStateCollector`   |
-//! | `taskvisor`            | Taskvisor events   | `PrometheusTaskvisorSubscriber`  |
-//! | `taskvisor-controller` | Controller events  | Controller subscriber metrics    |
-//!
-//! The `full` feature enables every integration in the table.
-//!
-//! ## Registration
-//!
-//! Metrics adapters register their collectors as one group.
-//! A descriptor conflict rejects the complete group.
-//! It does not leave part of that group in the registry.
-//!
-//! The state collector is different.
-//! Construct it first, then register it as a [`prometheus::core::Collector`].
-//!
-//! ## Quick Start
-//!
-//! ```rust
-//! use solti_prometheus::{Error, Registry, register_build_info};
-//!
-//! # fn main() -> Result<(), Error> {
-//! let registry = Registry::new();
-//! register_build_info(
-//!     &registry,
-//!     &[("version", env!("CARGO_PKG_VERSION"))],
-//! )?;
-//!
-//! assert!(!registry.gather().is_empty());
-//! # Ok(()) }
-//! ```
+//! Isolated Prometheus registry for one Solti observer.
+//! Only terminal result classes are labels. Observer gaps restore the
+//! gauge, while durations and counters cover observed changes.
+use prometheus::{Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, Opts, Registry};
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-#![cfg_attr(docsrs, feature(doc_cfg))]
+use solti_observe::{Observer, Sample, label};
 
-/// Compiles the runnable Rust code blocks in `README.md` as doctests.
-#[cfg(all(doctest, feature = "full"))]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
+/// Prometheus collector set with its own registry and no global registration.
+#[derive(Clone, Debug)]
+pub struct Prometheus {
+    registry: Registry,
+    active: IntGauge,
+    attempts: Histogram,
+    finished: IntCounterVec,
+    gaps: IntCounter,
+}
 
-#[cfg(any(feature = "runner", feature = "state", feature = "taskvisor"))]
-mod register;
+impl Prometheus {
+    /// Creates the four metric families in an isolated registry.
+    ///
+    /// # Errors
+    /// Returns an error if descriptor construction or registration fails.
+    pub fn new() -> Result<Self, prometheus::Error> {
+        let registry = Registry::new();
+        let active = IntGauge::new(
+            "solti_active_submissions",
+            "Live submissions including reservations",
+        )?;
+        let attempts = Histogram::with_opts(HistogramOpts::new(
+            "solti_attempt_seconds",
+            "Time to an attempt decision",
+        ))?;
+        let finished = IntCounterVec::new(
+            Opts::new("solti_finished_total", "Observed terminal submissions"),
+            &["result"],
+        )?;
+        let gaps = IntCounter::new("solti_observer_resyncs_total", "Resyncs after observer lag")?;
+        registry.register(Box::new(active.clone()))?;
+        registry.register(Box::new(attempts.clone()))?;
+        registry.register(Box::new(finished.clone()))?;
+        registry.register(Box::new(gaps.clone()))?;
+        Ok(Self {
+            registry,
+            active,
+            attempts,
+            finished,
+            gaps,
+        })
+    }
 
-#[cfg(feature = "taskvisor")]
-mod subscriber;
-#[cfg(feature = "taskvisor")]
-#[cfg_attr(docsrs, doc(cfg(feature = "taskvisor")))]
-pub use subscriber::{DEFAULT_TASKVISOR_QUEUE_CAPACITY, PrometheusTaskvisorSubscriber};
+    /// Access for gathering or registering additional application metrics.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
 
-#[cfg(feature = "process")]
-mod process;
-#[cfg(feature = "process")]
-#[cfg_attr(docsrs, doc(cfg(feature = "process")))]
-pub use process::register_process_collector;
+    /// Encodes this registry in Prometheus text format.
+    ///
+    /// # Errors
+    /// Returns encoding errors from the exporter.
+    pub fn encode(&self) -> Result<String, prometheus::Error> {
+        prometheus::TextEncoder::new().encode_to_string(&self.registry.gather())
+    }
+}
 
-#[cfg(feature = "runner")]
-mod backend;
-#[cfg(feature = "runner")]
-#[cfg_attr(docsrs, doc(cfg(feature = "runner")))]
-pub use backend::PrometheusRunnerMetrics;
-
-mod info;
-pub use info::register_build_info;
-
-#[cfg(feature = "server")]
-mod server;
-#[cfg(feature = "server")]
-#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
-pub use server::{
-    METRICS_SERVER_SLOT, MetricsServerConfig, MetricsServerConfigError, server, server_with_config,
-};
-
-#[cfg(feature = "state")]
-mod state;
-#[cfg(feature = "state")]
-#[cfg_attr(docsrs, doc(cfg(feature = "state")))]
-pub use state::PrometheusCoreStateCollector;
-
-pub use prometheus::{Error, Registry};
+impl Observer for Prometheus {
+    fn record(&self, sample: Sample) {
+        match sample {
+            Sample::Active(count) => self.active.set(count.try_into().unwrap_or(i64::MAX)),
+            Sample::Attempt { elapsed, .. } => self.attempts.observe(elapsed.as_secs_f64()),
+            Sample::Finished(kind) => self.finished.with_label_values(&[label(kind)]).inc(),
+            Sample::Gap => self.gaps.inc(),
+            _ => {}
+        }
+    }
+}

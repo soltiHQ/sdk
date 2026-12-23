@@ -1,99 +1,125 @@
----
-title: Architecture and ownership
-description: Locate every SDK crate by its responsibility and follow the contracts shared by runtime, execution, transport, and operations processes.
----
+# SDK architecture and operating limits
 
-# Architecture and ownership
+## Dependency boundaries
 
-The SDK is an acyclic workspace of eleven product crates.
-The application is the composition root: it selects features, registers
-implementations, supplies configuration, starts services, and joins shutdown.
-The `solti` facade forwards features and namespaces. It owns no runtime logic.
+`solti-runtime` adapts typed work to Tenure. `solti-observe` consumes its
+events and records. These are the only unconditional SDK dependencies of
+the facade. See the [crate and feature table](../README.md#choose-an-entry-point).
 
-## Locate a responsibility
+Use a plain `async fn(Context, I) -> Result<O, E>` or implement `Workload<I>`
+for shared state. `Runtime::submit` moves its input into one attempt.
+`Runtime::submit_with_timeout(key, work, input, limit)` adds a deadline to
+that same path. Expiry yields `AttemptError::Timeout`. A zero limit permits
+one poll. `Runtime::task` exposes Tenure's retry policy and requires a fresh
+clone of the input for each attempt.
+Use `Arc` for expensive repeatable inputs. A `Handle` preserves the final
+typed result. Dropping it detaches. Keep the runtime alive through shutdown.
 
-| Crate | Owns | Why it exists separately | Process guides |
-|---|---|---|---|
-| [`solti`](../crates/solti/src/lib.rs) | Feature forwarding and canonical namespaces | A binary can compose components through one dependency without changing their boundaries. | [Installation](installation.md), [agent assembly](building-an-agent.md) |
-| [`solti-model`](../crates/solti-model/src/lib.rs) | Task resources, workloads and their declared types and schemas, policies, queries, identities, capabilities, tokens | Callers, runtime, runners, and transports share validated data contracts. | [Resources](task-resources.md), [collections](collections-and-watches.md) |
-| [`solti-runner`](../crates/solti-runner/src/lib.rs) | Runner trait, routing, build context, build admission, output and metrics interfaces | Core can construct work without depending on an execution backend. | [Custom runners](routing-and-custom-runners.md), [reconciliation](reconciliation.md) |
-| [`solti-core`](../crates/solti-core/src/lib.rs) | Desired state, reconciliation, status projection, retained runs, watches, output, persistence dispatch | Resource lifecycle stays separate from operating-system execution and network serving. | [Management](managing-tasks.md), [reconciliation](reconciliation.md), [persistence](persistence.md) |
-| [`solti-exec`](../crates/solti-exec/src/lib.rs) | Subprocess, container-engine, native containerd, and host-process implementations, and the `Subprocess` and `Container` workload types | A binary chooses execution and platform policy without coupling them to core. | [Subprocesses](subprocesses.md), [containers and isolation](containers-and-isolation.md) |
-| [`solti-cron`](../crates/solti-cron/src/lib.rs) | IANA timezone calendars and sequential scheduled TaskRef invocations | Scheduling composes with the Taskvisor task contract without depending on core or execution backends. | [Calendars](cron-scheduling.md) |
-| [`solti-chain`](../crates/solti-chain/src/lib.rs) | Conditional sequential composition inside one outer Task | Existing workload runners can be combined without adding child Task resources or a new transport API. | [Chains](chains.md) |
-| [`solti-control`](../crates/solti-control/src/lib.rs) | Outbound pull client of Podium: desired-set reconciliation, reports, log upload, managed-by label | The agent opens every connection and listens on no control port. | [Control plane](control-plane.md) |
-| [`solti-tls`](../crates/solti-tls/src/lib.rs) | PEM material, identities, trust roots, loaded TLS/mTLS configurations | Inbound and outbound integrations share TLS types without depending on core. | [TLS and authentication](tls-and-authentication.md) |
-| [`solti-observe`](../crates/solti-observe/src/lib.rs) | Global logging configuration and optional timezone-maintenance task | A binary chooses logging and supervises maintenance explicitly. | [Observability](observability.md) |
-| [`solti-prometheus`](../crates/solti-prometheus/src/lib.rs) | Feature-selected producer adapters, collectors, registry helpers, exporter task | Metrics producers keep their own contracts; a binary chooses what to connect and expose. | [Observability](observability.md) |
+The [runtime](../crates/solti-runtime/src/lib.rs) delegates key ownership,
+limits, policy and events to Tenure. Runtime defaults leave admission uncapped.
+Use `Runtime::with_config` to bound keys and simultaneous attempts separately.
+A waiting key still counts against the key limit. A timeout applies per attempt
+after admission. A parent waiting on a child on the same supervisor can hold
+the last permit. Call inline with the same context instead. The [probe
+example](../crates/solti/examples/probe.rs) needs only one execution permit.
 
-[Taskvisor](https://github.com/soltiHQ/taskvisor) is an external dependency, not
-another SDK workspace crate. It owns supervised attempt execution and keyed
-admission.
+For trusted raw-line analysis, use `process::inspect(&ctx, &command, callback)`
+or `process::inspect_with(&ctx, &local, &command, callback)` for a shared
+process budget. Both observe cancellation and publish only sanitized lines
+to the attempt sink and capture. Keep raw bytes out of logs and results.
+The [external tests](../examples/consumer/src/main.rs) cover cancellation
+from the inspector and redaction on both streams.
 
-## Distinguish dependency direction from runtime flow
+## Queued and inline work
 
-Core and execution both consume the runner contract; core does not depend on exec.
-Control depends on core and model, plus TLS with its `tls` feature, and starts no inbound server.
-TLS has no SDK dependencies. Prometheus dependencies are selected by adapter features.
-No component depends on the `solti` facade.
+Use Tenure's builder for replacement. `Runner` adds bounded FIFO admission
+per key and opt-in joining. A join reuses the first input, output route,
+name and cancellation authority. Choose a join identity covering every
+property that must match, including the security context. Do not share a
+ticket across callers who may not see the same result or cancel the job.
+Waiting jobs hold no attempt permit. Capacities include active jobs.
+`Running` means the head of a key, which may still await a Tenure permit.
 
-```mermaid
-flowchart TB
-accTitle: Application composition and dependency boundaries
-accDescr: The application connects independent SDK layers. Core and execution share the runner contract rather than depending on each other.
-App["Application binary"] --> Core["Core: resource runtime"]
-App --> Exec["Exec or application runner"]
-App --> Chain["Chain runner"]
-App --> Cron["Cron calendar wrapper"]
-Cron --> TV["Taskvisor task contract"]
-App --> Control["Control client"]
-App --> Ops["Logging, TLS, metrics"]
-Control --> Core
-Core --> Runner["Runner contract"]
-Exec --> Runner
-Chain --> Runner
-Runner --> Model["Model contracts"]
-Core --> Model
-Control --> Model
-Runner --> TV["Taskvisor task contract"]
-Core --> TV
-```
+The application can feed jobs directly from a channel, CLI, message broker
+or `Cron::tick`. It owns acknowledgement and missed-run policy. A cron tick
+is in UTC and schedules the next future occurrence. `workflow::then` shares
+the context and stops between steps on cancellation. A retry reruns the
+whole composition. Cleanup and compensation remain application decisions.
 
-This diagram shows component consumption, not the order in which every callback runs.
-The [Cargo manifests](../Cargo.toml) and [facade feature map](../crates/solti/Cargo.toml)
-are the source of dependency and feature selection.
+## Dispatch and replacement
 
-## Follow the main cross-crate processes
+The agent owns a private runtime. Remote requests reach it only through an application-selected transport. One controller serializes transitions,
+records intent and admits attempts. A catalog entry binds an operation name,
+positive version and invocation mode to a typed decoder and handler. Reject
+untrusted fields in application inputs with `#[serde(deny_unknown_fields)]`.
+Validate business constraints before touching external resources. An empty
+catalog authorizes no operations. Avoid embedding arbitrary executable names,
+flags, shell text or secrets in a remote schema.
 
-| Process | Handoffs | Boundary to preserve |
-|---|---|---|
-| Routed Task execution | Model manifest → core commit → runner selection/build → Taskvisor → backend attempt | Build is not execution; commit is not admission or success. |
-| Embedded maintenance | Application, control or observe/Prometheus creates manifest + TaskRef → core → Taskvisor | No runner selection; the control client reconciles only tasks labeled by its Podium store. |
-| Desired-state replacement | Model spec revision → core coordinator → cancellable runner build → runtime replacement → status | Latest wins; no staged rollout or rollback of accepted external effects. |
-| Conditional work | Chain workload → runner catalog → nested executable tasks → one outer Taskvisor attempt | One active step; outer policy, status, history, and output remain the resource boundary. |
-| Remote management | Podium desired set → Poll → control reconciler → core | The agent pulls; delivery of desired state is not execution success. |
-| Live output | Backend → runner OutputSink → core channel → Rust subscriber or control log upload | Bounded and lossy; exact Task identity matters. |
-| State export | Core commit → ordered state dispatcher → application TaskStateSink | Callback admission is not a database transaction or restart recovery. |
-| Agent reporting | Runner capability snapshot + core state and output sinks → control tasks → Podium | Report and log delivery are best effort and bounded; the agent listens on no port. |
-| Metrics | Producer hooks, Taskvisor events, core snapshots → adapters/collectors → Registry → exporter | Event delivery, state reads, and scrape completion have different guarantees. |
+| Action | First request | Redelivery and updates |
+| --- | --- | --- |
+| `Run` | Save intent, then launch one attempt | Same retained ID and payload return status. Different contents conflict |
+| `Cancel` | Signal command and persist accepted stop | Read the terminal phase and `stop_requested` together |
+| `Apply` | Launch a convergence pass | Equal requests are idempotent. Reject earlier revisions. Persist the newest goal before stopping a previous pass |
+| `Remove` | Stop managing, retain a revision watermark | A higher revision can recreate the resource. External state remains untouched |
+| `Status` | Return a receipt or a sanitized failure | A point-in-time query, independent of delivery acknowledgement |
 
-## Keep these owners explicit
+An old pass may finish during replacement. The controller waits for its
+completion and compares the active revision with durable intent before
+publishing a result. Intermediate updates coalesce. A pass that sees a stop
+can still return successfully. A thrown-away future cannot guarantee that
+external side effects have stopped. For processes, budget for the inner
+deadline, TERM grace, drain and reaping before any outer hard deadline.
+See [process guidance](../crates/solti-process/README.md).
 
-Core owns its observer, coordinator, state, retention worker, and configured
-persistence dispatchers. It does not own an application's listener,
-external database, containerd daemon, or all backend cleanup workers merely
-because a runner was registered.
+The controller ticks every 30 seconds by default and rechecks idle resources,
+including failed ones. A pass may run shortly before the next tick. The handler
+must be safe to repeat. Avoid synchronized high-cost checks across large fleets.
+By default the agent allows 32 simultaneous attempts, a 64-request inbox,
+256 active or retained commands, and 256 resource identities including
+tombstones. JSON input and result budgets default to 64 KiB each, at most
+64 container levels. These limits cover encoded data. Workload allocations,
+external process memory and filesystem effects require application limits.
 
-Retain runner handles when they provide an explicit shutdown method.
-The subprocess examples join core shutdown and then the subprocess runner's
-finalizer. See [agent assembly](building-an-agent.md) and
-[cancellation and shutdown](cancellation-and-shutdown.md).
+## Recovery
 
-## Find the implementation
+The controller serializes [Store](../crates/solti-agent/src/store.rs) calls.
+A slow store delays admission and cancellation. A failed load rejects startup.
+A failed save closes admission and triggers shutdown. An incomplete command
+recovers as `Interrupted`. The application must determine whether an external
+side effect occurred before retrying. The oldest completed command can be
+evicted to admit a new one. Redelivery after eviction may execute again.
+Reconcile uses the latest desired state on restart.
 
-- [Model source guide](../crates/solti-model/ARCHITECTURE.md): fields, ownership, validation, collections.
-- [Core source guide](../crates/solti-core/ARCHITECTURE.md): resource commit, reconciliation, observer, output, shutdown.
-- [Runner router](../crates/solti-runner/src/router.rs): immutable registration snapshots and build entry points.
-- [Execution source guide](../crates/solti-exec/ARCHITECTURE.md): attempt ownership, platform controls, and cleanup.
-- [Control client](../crates/solti-control/src/control.rs): embedded poll, report and log tasks.
-- [API reference map](api-reference.md): every product crate and its public entry points.
+The optional [FileStore](../crates/solti-storage) uses a dedicated
+directory, a single cooperating writer, a 128 MiB JSON snapshot, an atomic
+rename and filesystem sync. `SqliteStore` uses a single-row transaction
+under the same directory lock. Both store cleartext. Keep tokens outside snapshots. For larger stores
+or multiple hosts implement `Store` with the required fencing, durability and
+deadlines. This alpha provides no distributed coordination.
+
+## Observation and delivery
+
+Output sinks execute synchronously. Keep them fast, scrub payloads before
+calling them and use bounded queues with an explicit overflow policy for
+async delivery. `Output::tee` forwards the same record to two destinations.
+`observe::output` moves explicitly sanitized messages to a bounded channel.
+Oversized records, a failed sanitizer, overflow and disconnect increment the
+loss counter. Custom synchronous hooks run inside the attempt, so they must
+avoid panics and blocking. Test recorders are unbounded and intended for
+finite tests. `History::record` retains the most recent terminal changes
+from one event cursor, independent of command receipt retention.
+
+`metrics::observe` consumes a Tenure snapshot and subsequent revision batches.
+A lagging observer resynchronizes active counts and reports a gap. Counters
+cannot reconstruct missed completions. Applications may supply a closure,
+a Prometheus collector, an OpenTelemetry meter or a pair of observers.
+The optional tracing feature emits attempt spans without payloads. The SDK
+installs no global exporter, subscriber or HTTP listener by default.
+
+A Podium session exchanges capability lists, requests and receipts. It keeps
+one pending report in memory. `run_until` leaves shutdown with the caller.
+`serve_until` drains a standalone agent and attempts a final flush on normal
+stop. Registration is opt-in. Only an explicitly attached output feed sends
+sanitized events. See the [protocol
+proposal](../crates/solti-podium/README.md) for sequencing and failure handling.

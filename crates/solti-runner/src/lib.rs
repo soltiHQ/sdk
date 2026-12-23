@@ -1,155 +1,497 @@
-//! # solti-runner
+//! Bounded, keyed work for daemons. A [`Runner`] binds one typed workload to
+//! its own runtime. Different keys may proceed concurrently. Pending entries
+//! wait outside Tenure, leaving attempt permits available.
 //!
-//! Runner boundary for Solti workloads.
+//! [`Admission::Join`] compares an explicit application-provided identity
+//! within one key. The existing input, name and cancellation signal win.
+//! Results are shared through `Arc`, so neither input nor result needs `Clone`.
 //!
-//! A runner converts a [`solti_model::Task`] into a [`taskvisor::TaskRef`].
-//! The router returns a [`BuiltTask`] that keeps its [`RunId`] beside that task.
-//! Taskvisor owns execution after construction.
-//!
-//! ## Start Here
-//!
-//! Use [`Runner`] to implement an execution backend.
-//! Use [`RunnerRouter`] to register and select backends.
-//! Use [`RunnerCatalog`] to give a composing runner an immutable registration snapshot.
-//! Use [`BuildContext`] to inject shared runner dependencies.
-//!
-//! ## Flow
-//!
-//! ```text
-//! solti_model::Task
-//!         ▼
-//! RunnerRouter ── GVK + runnerSelector ──▶ Runner
-//!         │ allocates RunId                  │ builds TaskRef
-//!         │                                  ▼
-//!         └────────────────────────────▶ BuiltTask { RunId, TaskRef }
 //! ```
+//! use solti_runner::{Admission, Config, Runner};
+//! use solti_runtime::Context;
 //!
-//! The router checks runners in registration order.
-//! The first matching runner is selected.
-//! [`RunnerRouter::validate`] checks a task's workload body with that same runner's declared check.
-//!
-//! [`solti_model::TaskWorkload::Embedded`] bypasses this flow.
-//! The router rejects it before runner selection.
-//!
-//! ## Registration
-//!
-//! Registration captures an immutable capability snapshot.
-//! The snapshot contains the runner name, labels, and declared workload types with their schema fingerprints.
-//! A runner declares each type as a [`solti_model::WorkloadDecl`]: GVK, JSON Schema and body check.
-//! An unusable declaration, more than 64 runners or more than 256 distinct schemas fail registration.
-//! Routing, validation and agent capability discovery use the same snapshot.
-//! [`RunnerRouter::catalog`] additionally captures the registered runner handles and their routing order for composition.
-//!
-//! ## Build Contract
-//!
-//! The router allocates a [`RunId`] for each build.
-//! It passes the ID to the selected runner and returns the same ID with the executable task in [`BuiltTask`].
-//!
-//! Building is asynchronous and cancellation-aware.
-//! It does not start or supervise the task.
-//! The task inside [`BuiltTask`] may execute more than one attempt.
-//!
-//! ## Output and Metrics
-//!
-//! [`OutputPublisher`] creates attempt-scoped [`OutputSink`] values.
-//! Runners publish stdout and stderr chunks through those sinks.
-//! Channel ownership and subscriptions stay outside this crate.
-//!
-//! [`MetricsBackend`] records runner setup and cleanup errors.
-//! Task lifecycle metrics come from taskvisor events.
-//! [`NoOpMetrics`] is used by default.
-//!
-//! ## Main Types
-//!
-//! | Area          | Types                                                   |
-//! |---------------|---------------------------------------------------------|
-//! | Runner plugin | [`Runner`], [`RunnerRouter`], [`RunnerCatalog`]         |
-//! | Build result  | [`BuiltTask`], [`RunId`]                                |
-//! | Build data    | [`BuildContext`], [`BuildCancellation`], [`BuildScope`] |
-//! | Admission     | [`RunnerBuildAdmission`], [`AdmittedBuild`]             |
-//! | Build owner   | [`BuildCancellationHandle`]                             |
-//! | Output        | [`OutputPublisher`], [`OutputSink`]                     |
-//! | Run allocator | [`make_run_id`]                                         |
-//! | Metrics       | [`MetricsBackend`], [`MetricsHandle`], [`NoOpMetrics`]  |
-//! | Metric labels | [`RunnerType`], [`RunnerErrorKind`]                     |
-//! | Errors        | [`RouterError`], [`RunnerError`]                        |
-//!
-//! ## Quick Start
-//!
-//! Register a runner and build a task:
-//!
-//! ```rust,no_run
-//! use std::sync::Arc;
-//! use solti_runner::RunnerRouter;
-//!
-//! # use solti_model::{Task, WorkloadDecl};
-//! # use solti_runner::{BuildContext, BuiltTask, RunId, Runner, RunnerError};
-//! # use taskvisor::{TaskContext, TaskError, TaskFn, TaskRef};
-//! # struct MyRunner;
-//! # #[solti_runner::async_trait]
-//! # impl Runner for MyRunner {
-//! #     fn name(&self) -> &str { "my-runner" }
-//! #     fn workload_types(&self) -> Vec<WorkloadDecl> {
-//! #         vec![WorkloadDecl::object("tasks.example.io/v1", "Echo")]
-//! #     }
-//! #     async fn build_task(&self, _task: &Task, _run_id: &RunId, _ctx: &BuildContext, _cancellation: &solti_runner::BuildCancellation, _scope: &mut solti_runner::BuildScope) -> Result<TaskRef, RunnerError> {
-//! #         Ok(TaskFn::arc(|_ctx: TaskContext| async move { Ok::<(), TaskError>(()) }))
-//! #     }
-//! # }
-//! # async fn demo(resource: &Task) -> Result<BuiltTask, Box<dyn std::error::Error>> {
-//! let mut router = RunnerRouter::new();
-//! router.register(Arc::new(MyRunner))?;
-//!
-//! let built = router.build(resource).await?;
-//! # Ok(built)
-//! # }
+//! # #[tokio::main(flavor="current_thread")]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let worker = Runner::new(|_: Context, n: u32| async move {
+//!     Ok::<_, ()>(n * 2)
+//! }, Config::default())?;
+//! let job = worker.submit("disk", "scan", 21, Admission::Queue)?;
+//! assert_eq!(job.wait().await?.result.as_ref().ok(), Some(&42));
+//! worker.shutdown().await;
+//! # Ok(()) }
 //! ```
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
-/// Compiles the runnable Rust code blocks in `README.md` as doctests.
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
-
-mod runner;
-pub use runner::Runner;
-
-mod cancellation;
-pub use cancellation::{BuildCancellation, BuildCancellationHandle};
-
-mod admission;
-pub use admission::{BuildAdmissionConfigError, BuildScope, RunnerBuildAdmission};
-
-/// Attribute used to implement async SDK traits without an additional dependency.
-pub use async_trait::async_trait;
-
-mod error;
-pub use error::{RouterError, RunnerError};
-
-mod callback;
-
-mod context;
-pub use context::BuildContext;
-
-mod environment;
-pub use environment::{RunnerEnv, merge_env};
-
-mod router;
-pub use router::{AdmittedBuild, BuiltTask, RunnerCatalog, RunnerRouter};
-
-mod id;
-pub use id::{RunId, make_run_id};
-
-mod output;
-pub use output::{
-    OutputChunkRef, OutputPublisher, OutputPublisherHandle, OutputSink, noop_output_publisher,
-    request_output_sink,
+use solti_runtime::{Completion, ConfigError, Handle, Key, Runtime, SubmitError, Workload};
+use std::{
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
+    fmt,
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    time::{Duration, SystemTime},
 };
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
-pub mod metrics;
-pub use metrics::{
-    MetricsBackend, MetricsHandle, NoOpMetrics, RunnerErrorKind, RunnerType, noop_metrics,
-    record_runner_error,
-};
+/// Bounded admission policy for a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Fail immediately when another job holds the key.
+    Reject,
+    /// Wait in FIFO order.
+    Queue,
+    /// Reuse a matching active or queued job. Otherwise enqueue.
+    Join(String),
+}
+
+/// Bounds include both running and queued jobs. A join consumes no new slot.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Maximum jobs across all keys.
+    pub capacity: usize,
+    /// Maximum jobs for one key.
+    pub per_key: usize,
+    /// Maximum number of attempts executing concurrently.
+    pub max_concurrent_attempts: usize,
+    /// Time allowed for cooperative cancellation before Tenure drops a future.
+    pub grace: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            capacity: 256,
+            per_key: 32,
+            max_concurrent_attempts: 16,
+            grace: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Admission, configuration and driver errors. Application errors stay in the
+/// typed Tenure completion returned from [`Job::wait`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// The runtime could not start.
+    #[error(transparent)]
+    Runtime(#[from] ConfigError),
+    /// A bound is zero.
+    #[error("capacity and per-key capacity must be positive")]
+    InvalidCapacity,
+    /// Key has at least one outstanding submission.
+    #[error("key busy")]
+    Busy,
+    /// A global or per-key bound would be exceeded.
+    #[error("runner capacity exhausted")]
+    Full,
+    /// Shutdown closed admission.
+    #[error("runner closed")]
+    Closed,
+    /// A queued job was cancelled before it reached the supervisor.
+    #[error("cancelled before dispatch")]
+    Cancelled,
+    /// Supervisor rejected a dispatched job.
+    #[error(transparent)]
+    Admission(#[from] SubmitError),
+    /// Driver was dropped before publishing a terminal result.
+    #[error("execution driver interrupted")]
+    Interrupted,
+}
+
+/// Slot position. The front may be waiting for a concurrency permit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Waiting for an earlier job on the same key.
+    Queued,
+    /// Owns the key until termination.
+    Running,
+}
+
+/// Metadata for an admitted job. Names are labels, never cancellation targets.
+#[derive(Clone, Debug)]
+pub struct Active {
+    /// Exclusivity key.
+    pub key: String,
+    /// Application label.
+    pub name: String,
+    /// Slot position.
+    pub phase: Phase,
+    /// Wall-clock admission time.
+    pub created_at: SystemTime,
+}
+
+type ResultRef<T, E> = Result<Arc<Completion<T, E>>, Error>;
+
+struct Shared<T, E> {
+    name: String,
+    created_at: SystemTime,
+    join: Option<String>,
+    turn: Option<CancellationToken>,
+    stop: CancellationToken,
+    done: CancellationToken,
+    result: OnceLock<ResultRef<T, E>>,
+}
+
+/// Cloneable ticket for one admitted job. Dropping it detaches the caller.
+/// All holders have cancellation authority. Await [`Self::wait`] to observe cleanup.
+pub struct Job<T, E>(Arc<Shared<T, E>>);
+
+impl<T, E> Clone for Job<T, E> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T, E> fmt::Debug for Job<T, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Job")
+            .field("name", &self.name())
+            .field("finished", &self.is_finished())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T, E> Job<T, E> {
+    /// Label of the first compatible submission.
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+    /// Signals just this job, even when another submission reused its label.
+    pub fn cancel(&self) {
+        self.0.stop.cancel();
+    }
+    /// Checks whether the result is available.
+    pub fn is_finished(&self) -> bool {
+        self.0.done.is_cancelled()
+    }
+    /// Waits for the same result from any number of tasks. Cancel-safe.
+    ///
+    /// # Errors
+    /// Returns a dispatch or interruption error for jobs without a completion.
+    pub async fn wait(&self) -> ResultRef<T, E> {
+        solti_runtime::tenure::wait_isolated(self.0.done.cancelled()).await;
+        self.0
+            .result
+            .get()
+            .cloned()
+            .unwrap_or(Err(Error::Interrupted))
+    }
+}
+
+struct Book<T, E> {
+    slots: BTreeMap<String, VecDeque<Job<T, E>>>,
+    len: usize,
+    publishing: usize,
+    closed: bool,
+}
+
+struct Registry<T, E> {
+    book: Mutex<Book<T, E>>,
+    stop: CancellationToken,
+    drained: CancellationToken,
+}
+
+impl<T, E> Registry<T, E> {
+    fn lock(&self) -> MutexGuard<'_, Book<T, E>> {
+        self.book.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn close(&self) {
+        let empty = {
+            let mut book = self.lock();
+            book.closed = true;
+            book.len == 0 && book.publishing == 0
+        };
+        self.stop.cancel();
+        if empty {
+            self.drained.cancel();
+        }
+    }
+}
+
+// A guard exists before spawn. Even dropping an unpolled future releases the slot.
+struct Reservation<T, E> {
+    registry: Arc<Registry<T, E>>,
+    key: Key,
+    job: Job<T, E>,
+}
+
+impl<T, E> Drop for Reservation<T, E> {
+    fn drop(&mut self) {
+        let next = {
+            let mut book = self.registry.lock();
+            let Some(queue) = book.slots.get_mut(self.key.as_str()) else {
+                return;
+            };
+            let Some(index) = queue
+                .iter()
+                .position(|other| Arc::ptr_eq(&other.0, &self.job.0))
+            else {
+                return;
+            };
+            queue.remove(index);
+            let next = if queue.is_empty() {
+                book.slots.remove(self.key.as_str());
+                None
+            } else if index == 0 {
+                queue.front().and_then(|j| j.0.turn.clone())
+            } else {
+                None
+            };
+            book.len -= 1;
+            book.publishing += 1;
+            next.filter(|_| !book.closed)
+        };
+        self.job.0.done.cancel();
+        if let Some(turn) = next {
+            turn.cancel();
+        }
+        let drained = {
+            let mut book = self.registry.lock();
+            book.publishing -= 1;
+            book.closed && book.len == 0 && book.publishing == 0
+        };
+        if drained {
+            self.registry.drained.cancel();
+        }
+    }
+}
+
+type Launch<I, T, E> = dyn Fn(&Runtime, Key, I) -> Result<Handle<T, E>, SubmitError> + Send + Sync;
+
+impl<T, E> Reservation<T, E> {
+    async fn drive<I>(
+        &self,
+        runtime: &Runtime,
+        launch: &Launch<I, T, E>,
+        input: I,
+        grace: Duration,
+    ) -> ResultRef<T, E> {
+        let state = &self.job.0;
+        if let Some(turn) = &state.turn {
+            tokio::select! {
+                biased;
+                () = state.stop.cancelled() => return Err(Error::Cancelled),
+                () = turn.cancelled() => {}
+            }
+        }
+        // Close can race a turn granted before stop reached this child.
+        if self.registry.lock().closed || state.stop.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut task = match launch(runtime, self.key.clone(), input) {
+            Err(SubmitError::Closed) if state.stop.is_cancelled() => return Err(Error::Cancelled),
+            other => other?,
+        };
+        let done = tokio::select! {
+            biased;
+            () = state.stop.cancelled() => {
+                let _ = task.cancel(grace);
+                task.await
+            }
+            done = &mut task => done,
+        };
+        Ok(Arc::new(done))
+    }
+}
+
+/// Keyed executor with bounded waiting, shared completions and targeted cancellation.
+/// Keep it alive (or in an `Arc`) until shutdown. Drop signals outstanding work.
+pub struct Runner<I, T, E> {
+    config: Config,
+    runtime: Runtime,
+    launch: Arc<Launch<I, T, E>>,
+    registry: Arc<Registry<T, E>>,
+    executor: tokio::runtime::Handle,
+}
+
+impl<I, T, E> fmt::Debug for Runner<I, T, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Runner")
+            .field("config", &self.config)
+            .field("jobs", &self.registry.lock().len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<I, T, E> Drop for Runner<I, T, E> {
+    fn drop(&mut self) {
+        self.registry.close();
+    }
+}
+
+impl<I: Send + 'static, T: Send + Sync + 'static, E: Send + Sync + 'static> Runner<I, T, E> {
+    /// Constructs a runner on the current Tokio runtime.
+    ///
+    /// # Errors
+    /// Fails without an entered runtime or with invalid bounds.
+    pub fn new(
+        workload: impl Workload<I, Output = T, Error = E>,
+        config: Config,
+    ) -> Result<Self, Error> {
+        if config.capacity == 0 || config.per_key == 0 {
+            return Err(Error::InvalidCapacity);
+        }
+        let runtime = Runtime::with_config(
+            solti_runtime::Config::default()
+                .with_max_concurrent_attempts(config.max_concurrent_attempts)
+                .with_max_keys(config.capacity),
+        )?;
+        let workload = Arc::new(workload);
+        let launch = Arc::new(move |rt: &Runtime, key: Key, input: I| {
+            let workload = workload.clone();
+            rt.submit(
+                key,
+                move |ctx, input: I| {
+                    let workload = workload.clone();
+                    async move { workload.run(ctx, input).await }
+                },
+                input,
+            )
+        });
+        Ok(Self {
+            config,
+            runtime,
+            launch,
+            executor: tokio::runtime::Handle::try_current().map_err(|_| ConfigError::NoRuntime)?,
+            registry: Arc::new(Registry {
+                book: Mutex::new(Book {
+                    slots: BTreeMap::new(),
+                    len: 0,
+                    publishing: 0,
+                    closed: false,
+                }),
+                stop: CancellationToken::new(),
+                drained: CancellationToken::new(),
+            }),
+        })
+    }
+
+    /// Routes records from subsequent jobs to the application sink.
+    #[must_use]
+    pub fn with_output(mut self, output: impl solti_runtime::OutputSink) -> Self {
+        self.runtime = self.runtime.clone().with_output(output);
+        self
+    }
+
+    /// Submits a job without waiting for the key. One bounded driver per admitted job.
+    ///
+    /// # Errors
+    /// Returns [`Error::Busy`], [`Error::Full`] or [`Error::Closed`].
+    pub fn submit(
+        &self,
+        key: impl Into<String>,
+        name: impl Into<String>,
+        input: I,
+        admission: Admission,
+    ) -> Result<Job<T, E>, Error> {
+        let key = key.into();
+        let name = name.into();
+        let created_at = SystemTime::now();
+        // Attaching a child locks the cancellation tree. Keep that outside the queue lock.
+        let stop = self.registry.stop.child_token();
+        let (key, job) = {
+            let mut book = self.registry.lock();
+            if book.closed {
+                return Err(Error::Closed);
+            }
+            // A compatible join is still allowed at either capacity limit.
+            let full = book.len >= self.config.capacity;
+            let slot = book.slots.entry(key);
+            if let Entry::Occupied(entry) = &slot {
+                let queue = entry.get();
+                if admission == Admission::Reject {
+                    return Err(Error::Busy);
+                }
+                if let Admission::Join(ref identity) = admission
+                    && let Some(existing) = queue
+                        .iter()
+                        .find(|j| j.0.join.as_ref() == Some(identity) && !j.0.stop.is_cancelled())
+                {
+                    return Ok(existing.clone());
+                }
+                if queue.len() >= self.config.per_key {
+                    return Err(Error::Full);
+                }
+            }
+            if full {
+                return Err(Error::Full);
+            }
+            // Only jobs behind an existing owner need a handoff signal.
+            let job = Job(Arc::new(Shared {
+                name,
+                created_at,
+                turn: matches!(slot, Entry::Occupied(_)).then(CancellationToken::new),
+                stop,
+                done: CancellationToken::new(),
+                result: OnceLock::new(),
+                join: match admission {
+                    Admission::Join(identity) => Some(identity),
+                    _ => None,
+                },
+            }));
+            let task_key = Key::from(slot.key().as_str());
+            slot.or_default().push_back(job.clone());
+            book.len += 1;
+            (task_key, job)
+        };
+        let reservation = Reservation {
+            key,
+            job: job.clone(),
+            registry: self.registry.clone(),
+        };
+        let runtime = self.runtime.clone();
+        let launch = self.launch.clone();
+        let grace = self.config.grace;
+        let driver = async move {
+            let result = reservation.drive(&runtime, &*launch, input, grace).await;
+            let _ = reservation.job.0.result.set(result);
+        };
+        #[cfg(feature = "tracing")]
+        let driver = tracing::Instrument::in_current_span(driver);
+        self.executor.spawn(driver);
+        Ok(job)
+    }
+
+    /// Lists jobs in key and FIFO order.
+    pub fn active(&self) -> Vec<Active> {
+        self.registry
+            .lock()
+            .slots
+            .iter()
+            .flat_map(|(key, queue)| {
+                queue.iter().enumerate().map(move |(index, j)| Active {
+                    key: key.clone(),
+                    name: j.name().into(),
+                    created_at: j.0.created_at,
+                    phase: if index == 0 {
+                        Phase::Running
+                    } else {
+                        Phase::Queued
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Returns the runtime event cursor for jobs that reached an attempt slot.
+    pub fn subscribe(
+        &self,
+    ) -> (
+        solti_runtime::observe::Snapshot,
+        solti_runtime::observe::Events,
+    ) {
+        self.runtime.supervisor().subscribe()
+    }
+
+    /// Prevents new submissions, cancels waiting and running work, and drains completions.
+    ///
+    /// Jobs stopped before dispatch return [`Error::Cancelled`]. After dispatch,
+    /// Tenure records the first stop request it accepts. Both the driver's
+    /// cancellation (`Requested`) and supervisor shutdown (`Shutdown`) can win
+    /// during this call. Later requests may shorten grace without changing the
+    /// reason. The reason alone cannot identify a [`Job::cancel`] call.
+    pub async fn shutdown(&self) {
+        self.registry.close();
+        self.runtime.shutdown(self.config.grace).await;
+        solti_runtime::tenure::wait_isolated(self.registry.drained.cancelled()).await;
+    }
+}

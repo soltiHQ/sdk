@@ -1,0 +1,163 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{AgentError, Limits, Phase, Request, Status};
+
+/// A backend-specific error, preserved as the source of [`AgentError::Storage`].
+pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Single-writer, whole-state checkpoint interface.
+///
+/// Operations are serialized. Save atomically and durably before returning
+/// success. Reject corruption on read. Ensure exclusive ownership across
+/// processes if the backend is shared. A storage failure closes admission.
+/// An unwinding panic from a backend operation is reported as a storage failure;
+/// the agent drains execution without flushing unconfirmed mutations.
+/// Slow saves delay receipts, status queries and cancellations.
+///
+/// Checkpoints can contain arbitrary application inputs and outputs. Protect
+/// access to storage and apply an appropriate size limit before decoding.
+pub trait Store: Send + Sync + 'static {
+    /// Retrieves the last saved checkpoint, or `None` for a fresh store.
+    ///
+    /// # Errors
+    ///
+    /// Return an error for I/O, decoding or integrity failures.
+    fn load(&self) -> impl Future<Output = Result<Option<Checkpoint>, StoreError>> + Send;
+
+    /// Atomically replaces the previous snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Return an error if persistence cannot be confirmed.
+    fn save(&self, state: &Checkpoint) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+/// Volatile default. State only lives inside the active controller.
+#[derive(Debug, Default)]
+pub struct Memory;
+
+impl Store for Memory {
+    async fn load(&self) -> Result<Option<Checkpoint>, StoreError> {
+        Ok(None)
+    }
+    async fn save(&self, _: &Checkpoint) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Record {
+    pub request: Request,
+    pub status: Status,
+}
+
+/// Opaque, versioned snapshot for a [Store]. Serialize and restore as a unit.
+/// Contains desired inputs, command receipts, deduplication order and tombstones.
+/// Active execution handles are process-local and excluded.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoint {
+    schema: u32,
+    pub(super) records: BTreeMap<String, Record>,
+    pub(super) completed: VecDeque<String>,
+}
+
+impl fmt::Debug for Checkpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Checkpoint")
+            .field("schema", &self.schema)
+            .field("records", &self.records.len())
+            .field("completed", &self.completed.len())
+            .finish()
+    }
+}
+
+impl Checkpoint {
+    pub(super) fn empty() -> Self {
+        Self {
+            schema: 1,
+            records: BTreeMap::new(),
+            completed: VecDeque::new(),
+        }
+    }
+
+    /// Validate all records before running any application code.
+    pub(super) fn restore(&mut self, limits: &Limits) -> Result<usize, AgentError> {
+        let invalid = AgentError::InvalidCheckpoint;
+        let mut completed: BTreeSet<_> = self.completed.iter().cloned().collect();
+        if self.schema != 1 || completed.len() != self.completed.len() {
+            return Err(invalid);
+        }
+
+        let mut commands = 0;
+        for (id, record) in &mut self.records {
+            let status = &mut record.status;
+            if record.request.id() != id
+                || status.id != *id
+                || crate::payload::validate(&record.request, limits.payload).is_err()
+                || status.output.is_some()
+                    != matches!(status.phase, Phase::Succeeded | Phase::Ready)
+                || status.failure.is_some() != (status.phase == Phase::Failed)
+                || status
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| !crate::payload::fits(output, limits.payload))
+            {
+                return Err(invalid);
+            }
+            let revision = match &record.request {
+                Request::Run { .. } if status.revision.is_none() => {
+                    commands += 1;
+                    match status.phase {
+                        Phase::Running | Phase::Stopping => {
+                            status.phase = Phase::Interrupted;
+                            self.completed.push_back(id.clone());
+                        }
+                        Phase::Succeeded
+                        | Phase::Cancelled
+                        | Phase::Failed
+                        | Phase::Interrupted
+                            if completed.remove(id) => {}
+                        _ => return Err(invalid),
+                    }
+                    None
+                }
+                Request::Apply { revision, .. }
+                    if matches!(
+                        status.phase,
+                        Phase::Running
+                            | Phase::Ready
+                            | Phase::Failed
+                            | Phase::Cancelled
+                            | Phase::Interrupted
+                    ) =>
+                {
+                    Some((*revision, Phase::Running))
+                }
+                Request::Remove { revision, .. }
+                    if matches!(status.phase, Phase::Stopping | Phase::Removed) =>
+                {
+                    Some((*revision, Phase::Removed))
+                }
+                _ => return Err(invalid),
+            };
+            if status.revision != revision.map(|(r, _)| r) {
+                return Err(invalid);
+            }
+            if let Some((revision, phase)) = revision {
+                *status = Status::new(id.clone(), Some(revision), phase);
+            }
+        }
+        if !completed.is_empty()
+            || commands > limits.commands
+            || self.records.len() - commands > limits.resources
+        {
+            return Err(invalid);
+        }
+        Ok(commands)
+    }
+}

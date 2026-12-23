@@ -1,197 +1,62 @@
-//! # solti
+//! Solti SDK for local workloads, workers and managed agents.
 //!
-//! Feature and namespace façade for the modular Solti SDK.
-//! It contains no runtime logic.
-//! Features select component crates and expose them under stable namespaces.
+//! Start with [`Runtime`] and an async function. Add `agent` for dispatch,
+//! `process` for managed commands, or `podium` for pull-based delivery.
+//! Adapters are opt-in. Applications own their Tokio runtime and exporters.
 //!
-//! Use this crate when an agent binary needs several SDK components.
-//! Depend on a component crate directly when one component is enough.
-//!
-//! ## Start Here
-//!
-//! 1. Choose the capabilities required by the binary.
-//! 2. Enable their `solti` features.
-//! 3. Import each component through its namespace.
-//! 4. Build and own the application runtime.
-//!
-//! All features are disabled by default.
-//! Higher-level features enable their required lower layers.
-//!
-//! ## Feature Flow
-//!
-//! ```text
-//! application features
-//!          ▼
-//!        solti
-//!          ├── model ─────────────► solti-model
-//!          ├── model-schema ──────► solti-model + JSON Schema
-//!          ├── runner ────────────► solti-runner + model + taskvisor
-//!          ├── chain ─────────────► solti-chain + runner
-//!          ├── cron ──────────────► solti-cron + taskvisor
-//!          ├── core ──────────────► solti-core + runner + taskvisor/controller
-//!          ├── control ───────────► solti-control + core
-//!          ├── exec-* ────────────► solti-exec integrations
-//!          ├── observe-* ─────────► solti-observe integrations
-//!          ├── prometheus-* ──────► solti-prometheus integrations
-//!          └── tls ───────────────► solti-tls
 //! ```
+//! use solti::{Context, Runtime};
 //!
-//! Component crates never depend on this façade.
-//! The façade preserves their ownership boundaries.
+//! async fn double(_: Context, n: u32) -> std::io::Result<u64> {
+//!     Ok(2 * u64::from(n))
+//! }
 //!
-//! ## Choose Features
-//!
-//! | Need                         | Feature family          |
-//! |------------------------------|-------------------------|
-//! | Resource types               | `model`                 |
-//! | Resource and workload schema | `model-schema`          |
-//! | Runner registration          | `runner`                |
-//! | Conditional workload chain   | `chain`                 |
-//! | Calendar scheduling          | `cron`                  |
-//! | Desired-state supervision    | `core`                  |
-//! | Host process controls        | `exec-host-process`     |
-//! | Subprocess execution         | `exec-subprocess`       |
-//! | Container engine boundary    | `exec-container`        |
-//! | Native containerd 2.x        | `exec-containerd`       |
-//! | Seccomp host process filter  | `exec-seccomp`          |
-//! | Podium control-plane client  | `control`               |
-//! | Control client over HTTPS    | `control-tls`           |
-//! | Logging integrations         | `observe-*`             |
-//! | Prometheus integrations      | `prometheus-*`          |
-//! | Shared TLS types             | `tls`                   |
-//! | Taskvisor integrations       | `taskvisor-*`           |
-//!
-//! `exec-seccomp` enables the low-level host process filter.
-//! Combine it with `exec-subprocess` to filter subprocess attempts.
-//! `exec-container` exposes the engine-neutral container runner.
-//! `exec-containerd` adds the native containerd 2.x adapter.
-//!
-//! `control` exposes the pull client of the Podium control plane and enables `core`.
-//! Add `control-tls` for any `https://` endpoint, with platform or custom TLS roots;
-//! `control` alone connects to plaintext `http://` endpoints only.
-//! The agent opens every connection and listens on no control port.
-//!
-//! `model` exposes runtime model types without JSON Schema dependencies.
-//! Add `model-schema` when the application generates model schemas or derives a workload type
-//! declaration with `WorkloadDecl::of`.
-//! `chain` runs nested workloads sequentially inside one outer Task.
-//!
-//! Exactly one step is active at a time; steps do not receive independent Task lifecycle policies, status, or history.
-//! The `full` feature enables the complete standard integration set.
-//!
-//! ## Namespaces
-//!
-//! | Namespace      | Component crate       |
-//! |----------------|-----------------------|
-//! | `chain`        | `solti-chain`         |
-//! | `control`      | `solti-control`       |
-//! | `cron`         | `solti-cron`          |
-//! | `core`         | `solti-core`          |
-//! | `exec`         | `solti-exec`          |
-//! | `model`        | `solti-model`         |
-//! | `observe`      | `solti-observe`       |
-//! | `prometheus`   | `solti-prometheus`    |
-//! | `runner`       | `solti-runner`        |
-//! | `taskvisor`    | `taskvisor`           |
-//! | `tls`          | `solti-tls`           |
-//!
-//! A namespace exists only when its owning feature is enabled.
-//! Re-exported APIs keep their component-crate paths below that namespace.
-//!
-//! ## Quick Start
-//!
-//! Enable only the components used by the binary:
-//!
-//! ```toml
-//! [dependencies]
-//! solti = { version = "0.0", features = [
-//!     "control",
-//!     "exec-subprocess",
-//! ] }
-//! ```
-//!
-//! Use the canonical namespaces:
-//!
-//! ```rust,no_run
-//! # #[cfg(all(feature = "core", feature = "exec-subprocess"))]
-//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! use std::time::Duration;
-//!
-//! use solti::core::SupervisorApi;
-//! use solti::exec::subprocess::register_subprocess_runner;
-//! use solti::runner::RunnerRouter;
-//!
-//! let mut router = RunnerRouter::new();
-//! let subprocess_runner = register_subprocess_runner(&mut router, "default")?;
-//!
-//! let supervisor = SupervisorApi::builder(router).start().await?;
-//! // Run application work, then stop task supervision before subprocess cleanup.
-//! supervisor.shutdown().await?;
-//! subprocess_runner.shutdown(Duration::from_secs(5)).await?;
-//! # Ok(())
-//! # }
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let runtime = Runtime::new()?;
+//! let job = runtime.submit("example", double, 21)?;
+//! assert_eq!(job.await.result?, 42);
+//! runtime.shutdown(std::time::Duration::ZERO).await;
+//! # Ok(()) }
 //! ```
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-#![cfg_attr(docsrs, feature(doc_cfg))]
+#[doc(inline)]
+pub use solti_runtime::tenure;
+pub use solti_runtime::{self as runtime, Context, Runtime, Workload};
 
-/// Compiles the runnable Rust code blocks in the facade README as doctests.
-#[cfg(all(doctest, feature = "full"))]
-#[doc = include_str!("../README.md")]
-struct FacadeReadmeDoctests;
-
-/// Conditional composite workloads from `solti-chain`.
-#[cfg(feature = "chain")]
-#[cfg_attr(docsrs, doc(cfg(feature = "chain")))]
-pub use solti_chain as chain;
-
-/// Podium control-plane client from `solti-control`.
-#[cfg(feature = "control")]
-#[cfg_attr(docsrs, doc(cfg(feature = "control")))]
-pub use solti_control as control;
-
-/// Calendar schedules and supervised recurring tasks from `solti-cron`.
-#[cfg(feature = "cron")]
-#[cfg_attr(docsrs, doc(cfg(feature = "cron")))]
-pub use solti_cron as cron;
-
-/// Desired-state supervisor types from `solti-core`.
-#[cfg(feature = "core")]
-#[cfg_attr(docsrs, doc(cfg(feature = "core")))]
-pub use solti_core as core;
-
-/// Execution integrations from `solti-exec`.
-#[cfg(feature = "exec")]
-#[cfg_attr(docsrs, doc(cfg(feature = "exec")))]
-pub use solti_exec as exec;
-
-/// Resource and domain types from `solti-model`.
-#[cfg(feature = "model")]
-#[cfg_attr(docsrs, doc(cfg(feature = "model")))]
-pub use solti_model as model;
-
-/// Observability integrations from `solti-observe`.
-#[cfg(feature = "observe")]
-#[cfg_attr(docsrs, doc(cfg(feature = "observe")))]
-pub use solti_observe as observe;
-
-/// Prometheus integrations from `solti-prometheus`.
-#[cfg(feature = "prometheus-base")]
-#[cfg_attr(docsrs, doc(cfg(feature = "prometheus-base")))]
-pub use solti_prometheus as prometheus;
-
-/// Runner contracts and routing from `solti-runner`.
+#[cfg(feature = "agent")]
+pub use solti_agent as agent;
 #[cfg(feature = "runner")]
-#[cfg_attr(docsrs, doc(cfg(feature = "runner")))]
 pub use solti_runner as runner;
-
-/// Task supervision types from `taskvisor`.
-#[cfg(feature = "taskvisor")]
-#[cfg_attr(docsrs, doc(cfg(feature = "taskvisor")))]
-pub use taskvisor;
-
-/// TLS and mTLS configuration types from `solti-tls`.
+#[cfg(feature = "process")]
+pub mod process;
+#[cfg(feature = "agent")]
+pub use solti_agent::{Agent, Catalog};
+#[cfg(feature = "cli")]
+pub use solti_cli as cli;
+#[cfg(feature = "container")]
+pub use solti_container as container;
+#[cfg(feature = "cron")]
+pub use solti_cron as cron;
+#[cfg(feature = "model")]
+pub use solti_model as model;
+pub use solti_observe as observe;
+#[cfg(feature = "opentelemetry")]
+pub use solti_opentelemetry as opentelemetry;
+#[cfg(feature = "podium")]
+pub use solti_podium as podium;
+#[cfg(feature = "prometheus")]
+pub use solti_prometheus as prometheus;
+#[cfg(feature = "secrets")]
+pub use solti_secrets as secrets;
+#[cfg(feature = "storage")]
+pub use solti_storage as storage;
+#[cfg(feature = "test-util")]
+pub use solti_test as test_util;
 #[cfg(feature = "tls")]
-#[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
 pub use solti_tls as tls;
+#[cfg(feature = "tracing")]
+pub use solti_tracing as logging;
+#[cfg(feature = "workflow")]
+pub use solti_workflow as workflow;
+pub mod metrics;

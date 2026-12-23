@@ -1,0 +1,21 @@
+[package]
+name = "solti-test"
+description = "Standalone workload tests and controllable doubles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solti-runtime = { workspace = true, features = ["test-util"] }
+solti-process = { workspace = true, optional = true }
+tokio.workspace = true
+
+[features]
+default = []
+process = ["dep:solti-process"]

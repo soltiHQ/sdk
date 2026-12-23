@@ -1,0 +1,24 @@
+[package]
+name = "solti-storage"
+description = "Optional persistent agent checkpoints"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solti-agent.workspace = true
+tokio.workspace = true
+rustix = {workspace = true, features = ["fs", "process"]}
+serde_json.workspace = true
+tempfile.workspace = true
+rusqlite = { version = "0.44", features = ["bundled", "limits", "blob"], optional = true }
+
+[features]
+default = []
+sqlite = ["dep:rusqlite"]

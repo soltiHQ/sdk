@@ -1,137 +1,117 @@
-//! # solti-observe
-//!
-//! Shared logging configuration for Solti binaries.
-//! It validates settings and installs one global [`tracing`] subscriber.
-//!
-//! ## Start Here
-//!
-//! 1. Create a [`LoggerConfig`].
-//! 2. Choose a [`LoggerFormat`], [`LoggerLevel`], and [`LoggerTimeZone`].
-//! 3. Call [`init_logger`] once near process start.
-//! 4. Emit records through `tracing`.
-//!
-//! ## Flow
-//!
-//! ```text
-//! config file ──► LoggerConfig ──► init_logger()
-//!                                      │
-//!                    ┌─────────────────┼──────────────────┐
-//!                    ▼                 ▼                  ▼
-//!                  text              JSON             journald
-//!                    │                 │                  │
-//!                    └─────────────────┴──────────────────┘
-//!                                      │
-//!                                      ▼
-//!                              global subscriber
-//! ```
-//!
-//! Journald uses its native record fields and the configured level filter.
-//! Text and JSON use the configured timestamp and target settings.
-//! Text can also use ANSI colors.
-//!
-//! ## Quick Start
-//!
-//! ```rust,no_run
-//! use solti_observe::{LoggerConfig, LoggerLevel, init_logger};
-//!
-//! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let config = LoggerConfig {
-//!         level: LoggerLevel::new("taskvisor=debug,info")?,
-//!         ..Default::default()
-//!     };
-//!
-//!     init_logger(&config)?;
-//!     tracing::info!(event = "service.ready", "agent ready");
-//!     Ok(())
-//! }
-//! ```
-//!
-//! Only one global installation can succeed.
-//!
-//! ## Formats
-//!
-//! | Format                       | Feature    | Output                         |
-//! |------------------------------|------------|--------------------------------|
-//! | [`Text`](LoggerFormat::Text) | Always     | Human-readable lines           |
-//! | [`Json`](LoggerFormat::Json) | Always     | Structured JSON                |
-//! | `Journald`                   | `journald` | Native systemd journal records |
-//!
-//! Text output uses ANSI colors only when requested and stdout is a terminal.
-//! Journald initialization is available only on Linux.
-//! JSON output never uses ANSI colors.
-//!
-//! ## Filtering
-//!
-//! [`LoggerLevel`] validates a `tracing_subscriber::EnvFilter` expression.
-//! It preserves the original string for configuration round trips.
-//!
-//! ## Local Time
-//!
-//! UTC is the default.
-//! Text and JSON output can use the current local UTC offset:
-//!
-//! ```rust,no_run
-//! use solti_observe::{LoggerConfig, LoggerError, LoggerTimeZone, init_logger};
-//!
-//! # fn main() -> Result<(), LoggerError> {
-//! init_logger(&LoggerConfig {
-//!     timezone: LoggerTimeZone::Local,
-//!     ..Default::default()
-//! })?;
-//! # Ok(()) }
-//! ```
-//!
-//! [`init_logger`] detects the local offset first.
-//! It then installs the text or JSON subscriber.
-//! It returns [`LoggerError::LocalOffsetUnavailable`] when detection fails.
-//! It does not replace a requested local timezone with UTC.
-//!
-//! The offset stays cached after initialization.
-//! Feature `timezone-sync` adds a supervised task that refreshes it.
-//!
-//! ## Timezone Refresh
-//!
-//! ```text
-//! current system offset ──► timezone_sync task ──► atomic offset cache
-//!                                                       ▼
-//!                                                  text / JSON timer
-//! ```
-//!
-//! The task runs hourly after success.
-//! Failed detection uses exponential retry backoff.
-//!
-//! ## Feature Flags
-//!
-//! - `journald`: native journald output.
-//! - `log-compat`: forwards records from the `log` facade into `tracing`.
-//! - `timezone-sync`: supervised local-offset refresh task.
-//! - `full`: enables every optional integration.
-//!
-//! ## Main Types
-//!
-//! | Type               | Purpose                               |
-//! |--------------------|---------------------------------------|
-//! | [`LoggerConfig`]   | Complete serializable logger settings |
-//! | [`LoggerFormat`]   | Output backend selection              |
-//! | [`LoggerLevel`]    | Validated event filter                |
-//! | [`LoggerTimeZone`] | UTC or cached local timestamps        |
-//! | [`LoggerError`]    | Validation and initialization errors  |
+//! Application-owned observers of one supervisor. Run [`observe`] on a
+//! subscription from `runtime.supervisor().subscribe()` or `agent.subscribe()`.
+//! Use one observer per registry or meter scope to avoid overwriting gauges.
+//! Lag is reported explicitly. A snapshot restores the gauge, while counters
+//! and durations can only cover observed changes.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-#![cfg_attr(docsrs, feature(doc_cfg))]
+mod history;
+mod output;
+pub use history::History;
+pub use output::{OutputError, OutputFeed, OutputRecord, OutputSender, output};
 
-/// Compiles the runnable Rust code blocks in `README.md` as doctests.
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
-
-mod logger;
-pub use logger::{
-    LoggerConfig, LoggerError, LoggerFormat, LoggerLevel, LoggerTimeZone, init_logger,
+use solti_runtime::observe::{
+    AttemptResult, Change, Events, FinishKind, Phase, RecvError, Snapshot,
 };
+use std::{collections::HashMap, time::Duration};
 
-/// Builds the periodic timezone refresh task.
-#[cfg(feature = "timezone-sync")]
-#[cfg_attr(docsrs, doc(cfg(feature = "timezone-sync")))]
-pub use logger::timezone_sync;
+/// A bounded-cardinality observation without keys, inputs or error messages.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum Sample {
+    /// Live submissions, including pending replacements.
+    Active(usize),
+    /// An attempt reached a policy decision.
+    Attempt {
+        /// Elapsed execution time.
+        elapsed: Duration,
+        /// A fixed outcome classification.
+        result: AttemptResult,
+    },
+    /// Terminal outcome of one submission.
+    Finished(FinishKind),
+    /// Cursor overflow forced a resync. Further history can be unavailable.
+    Gap,
+}
+
+/// Implement on a metrics adapter, supply a closure, or pair two adapters.
+pub trait Observer {
+    /// Records one sample synchronously. Avoid blocking on the exporter.
+    fn record(&self, sample: Sample);
+}
+
+impl<F: Fn(Sample)> Observer for F {
+    fn record(&self, sample: Sample) {
+        self(sample);
+    }
+}
+
+impl<A: Observer, B: Observer> Observer for (A, B) {
+    fn record(&self, sample: Sample) {
+        self.0.record(sample);
+        self.1.record(sample);
+    }
+}
+
+/// Follows complete supervisor batches until shutdown. The active gauge
+/// updates after processing both sides of a replacement.
+pub async fn observe((initial, mut events): (Snapshot, Events), sink: impl Observer) {
+    let ids = |snapshot: Snapshot| {
+        snapshot
+            .submissions
+            .into_iter()
+            .map(|s| (s.id, matches!(s.phase, Phase::Deciding { .. })))
+            .collect::<HashMap<_, _>>()
+    };
+    let mut active = ids(initial);
+    sink.record(Sample::Active(active.len()));
+    loop {
+        let event = match events.recv().await {
+            Ok(event) => event,
+            Err(RecvError::Lagged(_)) => {
+                sink.record(Sample::Gap);
+                active = ids(events.resync());
+                sink.record(Sample::Active(active.len()));
+                continue;
+            }
+            Err(_) => break,
+        };
+        let before = active.len();
+        for change in event.changes.iter() {
+            match change {
+                Change::Updated(status) => {
+                    // A stop request can republish the same decision.
+                    let previous =
+                        active.insert(status.id, matches!(status.phase, Phase::Deciding { .. }));
+                    if let Phase::Deciding { elapsed, result } = status.phase
+                        && previous != Some(true)
+                    {
+                        sink.record(Sample::Attempt { elapsed, result });
+                    }
+                }
+                Change::Finished { id, result, .. } => {
+                    active.remove(id);
+                    sink.record(Sample::Finished(*result));
+                }
+                _ => {}
+            }
+        }
+        if before != active.len() {
+            sink.record(Sample::Active(active.len()));
+        }
+    }
+}
+
+/// Returns a fixed, low-cardinality outcome label.
+pub fn label(kind: FinishKind) -> &'static str {
+    match kind {
+        FinishKind::Completed(AttemptResult::Success) => "success",
+        FinishKind::Completed(AttemptResult::Failed) => "failed",
+        FinishKind::Completed(AttemptResult::TimedOut) => "timeout",
+        FinishKind::Completed(AttemptResult::Panicked) => "panic",
+        FinishKind::Cancelled => "cancelled",
+        FinishKind::Superseded => "superseded",
+        FinishKind::PolicyPanicked => "policy_panic",
+        FinishKind::Interrupted => "interrupted",
+        _ => "other",
+    }
+}

@@ -1,0 +1,474 @@
+//! Public lifecycle scenarios using the transport-independent API.
+use std::future::pending;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering::SeqCst},
+};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use solti_agent::{Agent, AgentError, Catalog, Failure, Kind, Phase, Request, Status};
+use solti_runtime::{Context, Record};
+use tokio::sync::{Notify, mpsc};
+use tokio::time::{advance, timeout};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+fn run(id: &str, input: Value) -> Request {
+    Request::Run {
+        id: id.into(),
+        operation: "sum".into(),
+        version: 1,
+        input,
+    }
+}
+
+fn apply(revision: u64, input: Value) -> Request {
+    Request::Apply {
+        id: "quota".into(),
+        operation: "ensure".into(),
+        version: 1,
+        revision,
+        input,
+    }
+}
+
+fn remove(revision: u64) -> Request {
+    Request::Remove {
+        id: "quota".into(),
+        revision,
+    }
+}
+
+fn status(id: &str) -> Request {
+    Request::Status { id: id.into() }
+}
+
+async fn until(agent: &Agent, id: &str, phase: Phase) -> Status {
+    for _ in 0..100 {
+        let current = agent.dispatch(status(id)).await.unwrap();
+        if current.phase == phase {
+            return current;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("did not reach {phase:?} for {id}")
+}
+
+#[tokio::test]
+async fn validate_before_admission_and_route_exact_contracts() {
+    let mut catalog = Catalog::new();
+    async fn sum(_: Context, n: u32) -> Result<u32, ()> {
+        Ok(n + 1)
+    }
+    catalog.command("sum", 1, sum).unwrap();
+    catalog.command("sum", 2, sum).unwrap();
+    assert!(matches!(
+        catalog.resource("sum", 1, sum),
+        Err(AgentError::Duplicate)
+    ));
+    assert!(matches!(
+        catalog.command("", 1, sum),
+        Err(AgentError::InvalidRequest)
+    ));
+    assert!(matches!(
+        catalog.command("sum", 0, sum),
+        Err(AgentError::InvalidRequest)
+    ));
+
+    let agent = Agent::builder(catalog)
+        .payload_limit(16)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(agent.capabilities().len(), 2);
+    assert_eq!(agent.capabilities()[0].kind, Kind::Command);
+    assert_eq!(agent.capabilities()[1].version, 2);
+    assert!(matches!(
+        agent.dispatch(run("bad id", json!(0))).await,
+        Err(AgentError::InvalidRequest)
+    ));
+    assert!(matches!(
+        agent.dispatch(run("a", json!("x".repeat(15)))).await,
+        Err(AgentError::PayloadLimit)
+    ));
+    assert!(matches!(
+        agent.dispatch(run("a", json!("x"))).await,
+        Err(AgentError::InvalidInput)
+    ));
+    let mut unsupported = run("a", json!(2));
+    if let Request::Run { version, .. } = &mut unsupported {
+        *version = 3;
+    }
+    assert!(matches!(
+        agent.dispatch(unsupported).await,
+        Err(AgentError::Unsupported)
+    ));
+    let mut resource = apply(1, json!(2));
+    if let Request::Apply { operation, .. } = &mut resource {
+        *operation = "sum".into();
+    }
+    assert!(matches!(
+        agent.dispatch(resource).await,
+        Err(AgentError::Unsupported)
+    ));
+    assert!(matches!(
+        agent.dispatch(status("a")).await,
+        Err(AgentError::NotFound)
+    ));
+    assert_eq!(
+        agent.dispatch(run("a", json!(3))).await.unwrap().phase,
+        Phase::Running
+    );
+    assert_eq!(
+        until(&agent, "a", Phase::Succeeded).await.output,
+        Some(json!(4))
+    );
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn command_deduplication_conflict_and_eviction() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut catalog = Catalog::new();
+    let calls = count.clone();
+    catalog
+        .command("sum", 1, move |_: Context, _: u32| {
+            let call = calls.fetch_add(1, SeqCst);
+            async move { Ok::<_, ()>(call) }
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog)
+        .max_commands(1)
+        .build()
+        .await
+        .unwrap();
+    let cmd = run("one", json!(1));
+    let (a, b) = tokio::join!(agent.dispatch(cmd.clone()), agent.dispatch(cmd.clone()));
+    a.unwrap();
+    b.unwrap();
+    let terminal = until(&agent, "one", Phase::Succeeded).await;
+    assert_eq!(terminal.output, Some(json!(0)));
+    assert_eq!(agent.dispatch(cmd.clone()).await.unwrap(), terminal);
+    assert!(matches!(
+        agent.dispatch(run("one", json!(2))).await,
+        Err(AgentError::Conflict)
+    ));
+    assert_eq!(count.load(SeqCst), 1);
+    agent.dispatch(run("two", json!(2))).await.unwrap();
+    until(&agent, "two", Phase::Succeeded).await;
+    assert!(matches!(
+        agent.dispatch(status("one")).await,
+        Err(AgentError::NotFound)
+    ));
+    agent.dispatch(cmd).await.unwrap();
+    assert_eq!(
+        until(&agent, "one", Phase::Succeeded).await.output,
+        Some(json!(2))
+    );
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_commands_are_never_evicted_and_cancel_releases_a_permit() {
+    let mut catalog = Catalog::new();
+    let (tx, mut started) = mpsc::unbounded_channel();
+    catalog
+        .command("sum", 1, move |ctx: Context, input: u32| {
+            let tx = tx.clone();
+            async move {
+                tx.send(input).unwrap();
+                if input == 1 {
+                    ctx.cancelled().await;
+                    pending::<()>().await;
+                }
+                Ok::<_, ()>(input)
+            }
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog)
+        .max_commands(2)
+        .max_concurrent_attempts(1)
+        .grace(SECOND)
+        .build()
+        .await
+        .unwrap();
+    agent.dispatch(run("one", json!(1))).await.unwrap();
+    assert_eq!(started.recv().await, Some(1));
+    agent.dispatch(run("two", json!(2))).await.unwrap();
+    assert!(matches!(
+        agent.dispatch(run("three", json!(3))).await,
+        Err(AgentError::Capacity)
+    ));
+    assert!(started.try_recv().is_err());
+    let stop = Request::Cancel { id: "one".into() };
+    assert_eq!(
+        agent.dispatch(stop.clone()).await.unwrap().phase,
+        Phase::Stopping
+    );
+    advance(2 * SECOND).await;
+    assert_eq!(timeout(SECOND, started.recv()).await.unwrap(), Some(2));
+    until(&agent, "one", Phase::Cancelled).await;
+    assert_eq!(agent.dispatch(stop).await.unwrap().phase, Phase::Cancelled);
+    until(&agent, "two", Phase::Succeeded).await;
+    let (a, b) = tokio::join!(agent.shutdown(), agent.shutdown());
+    a.unwrap();
+    b.unwrap();
+    assert!(matches!(
+        agent.dispatch(status("one")).await,
+        Err(AgentError::Closed)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_checks_repair_drift_and_release_capacity_between_attempts() {
+    let actual = Arc::new(AtomicUsize::new(0));
+    let mut catalog = Catalog::new();
+    let worker = actual.clone();
+    catalog
+        .resource("ensure", 1, move |ctx: Context, wanted: usize| {
+            let state = worker.clone();
+            async move {
+                ctx.emit("check");
+                Ok::<_, ()>(state.swap(wanted, SeqCst))
+            }
+        })
+        .unwrap();
+    catalog
+        .command("sum", 1, |_: Context, _: ()| async { Ok::<_, ()>(()) })
+        .unwrap();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let sink = output.clone();
+    let agent = Agent::builder(catalog)
+        .max_concurrent_attempts(1)
+        .max_resources(1)
+        .reconcile_interval(SECOND)
+        .output(move |r: Record<'_>| {
+            sink.lock()
+                .unwrap()
+                .push((r.key.as_str().to_owned(), r.revision))
+        })
+        .build()
+        .await
+        .unwrap();
+    let request = apply(1, json!(7));
+    agent.dispatch(request.clone()).await.unwrap();
+    let ready = until(&agent, "quota", Phase::Ready).await;
+    assert_eq!(ready.output, Some(json!(0)));
+    assert_eq!(agent.dispatch(request).await.unwrap(), ready);
+    assert!(matches!(
+        agent.dispatch(apply(1, json!(8))).await,
+        Err(AgentError::Conflict)
+    ));
+    assert!(matches!(
+        agent.dispatch(apply(2, json!("invalid"))).await,
+        Err(AgentError::InvalidInput)
+    ));
+    assert_eq!(agent.dispatch(status("quota")).await.unwrap(), ready);
+    agent.dispatch(run("one", Value::Null)).await.unwrap();
+    let unit = until(&agent, "one", Phase::Succeeded).await;
+    assert_eq!(unit.output, Some(Value::Null));
+    assert_eq!(
+        serde_json::from_value::<Status>(serde_json::to_value(&unit).unwrap()).unwrap(),
+        unit
+    );
+    assert_eq!(actual.swap(9, SeqCst), 7);
+    advance(SECOND).await;
+    for _ in 0..32 {
+        if actual.load(SeqCst) == 7 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let refreshed = until(&agent, "quota", Phase::Ready).await;
+    assert_eq!(refreshed.output, Some(json!(9)));
+    assert_eq!(refreshed.revision, Some(1));
+    assert_eq!(*output.lock().unwrap(), vec![("quota".into(), Some(1)); 2]);
+
+    let removed = agent.dispatch(remove(3)).await.unwrap();
+    assert_eq!(removed.phase, Phase::Removed);
+    assert_eq!(agent.dispatch(remove(3)).await.unwrap(), removed);
+    assert!(matches!(
+        agent.dispatch(apply(2, json!(8))).await,
+        Err(AgentError::Stale)
+    ));
+    assert!(matches!(
+        agent.dispatch(apply(3, json!(8))).await,
+        Err(AgentError::Conflict)
+    ));
+    assert!(matches!(
+        agent
+            .dispatch(Request::Remove {
+                id: "other".into(),
+                revision: 1
+            })
+            .await,
+        Err(AgentError::Capacity)
+    ));
+    advance(3 * SECOND).await;
+    assert_eq!(agent.dispatch(status("quota")).await.unwrap(), removed);
+    assert_eq!(output.lock().unwrap().len(), 2);
+    agent.dispatch(apply(4, json!(10))).await.unwrap();
+    assert_eq!(until(&agent, "quota", Phase::Ready).await.revision, Some(4));
+    assert_eq!(actual.load(SeqCst), 10);
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn updates_coalesce_while_previous_revision_cleans_up() {
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let gate = Arc::new(Notify::new());
+    let release = gate.clone();
+    let mut catalog = Catalog::new();
+    catalog
+        .resource("ensure", 1, move |ctx: Context, input: u32| {
+            let tx = tx.clone();
+            let gate = gate.clone();
+            async move {
+                tx.send(ctx.revision().unwrap()).unwrap();
+                if input == 1 {
+                    ctx.cancelled().await;
+                    gate.notified().await;
+                }
+                Ok::<_, ()>(input)
+            }
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog).build().await.unwrap();
+    agent.dispatch(apply(1, json!(1))).await.unwrap();
+    assert_eq!(events.recv().await, Some(1));
+    agent.dispatch(apply(2, json!(2))).await.unwrap();
+    assert_eq!(
+        agent.dispatch(remove(3)).await.unwrap().phase,
+        Phase::Stopping
+    );
+    agent.dispatch(apply(4, json!(4))).await.unwrap();
+    assert!(events.try_recv().is_err());
+    release.notify_one();
+    assert_eq!(timeout(SECOND, events.recv()).await.unwrap(), Some(4));
+    let ready = until(&agent, "quota", Phase::Ready).await;
+    assert_eq!(ready.revision, Some(4));
+    assert_eq!(ready.output, Some(json!(4)));
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn classified_failures_keep_secrets_out_of_responses() {
+    let mut catalog = Catalog::new();
+    catalog
+        .command("sum", 1, |_: Context, n: u32| async move {
+            match n {
+                1 => Err("private error"),
+                2 => Ok("private output"),
+                _ => pending().await,
+            }
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog)
+        .payload_limit(4)
+        .attempt_timeout(SECOND)
+        .build()
+        .await
+        .unwrap();
+    for (n, failure) in [
+        (1, Failure::Application),
+        (2, Failure::OutputLimit),
+        (3, Failure::Timeout),
+    ] {
+        let id = n.to_string();
+        agent.dispatch(run(&id, json!(n))).await.unwrap();
+        if n == 3 {
+            tokio::task::yield_now().await;
+            advance(2 * SECOND).await;
+        }
+        let failed = until(&agent, &id, Phase::Failed).await;
+        assert_eq!(failed.failure, Some(failure));
+        assert!(!serde_json::to_string(&failed).unwrap().contains("private"));
+    }
+    assert!(!format!("{:?}", run("a", json!("private input"))).contains("private"));
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_preserves_cooperative_result_and_stop_signal() {
+    let mut catalog = Catalog::new();
+    let ready = Arc::new(Notify::new());
+    let signal = ready.clone();
+    catalog
+        .command("sum", 1, move |ctx: Context, _: ()| {
+            let signal = signal.clone();
+            async move {
+                signal.notify_one();
+                ctx.cancelled().await;
+                Ok::<_, ()>("clean")
+            }
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog).build().await.unwrap();
+    agent.dispatch(run("one", Value::Null)).await.unwrap();
+    timeout(SECOND, ready.notified()).await.unwrap();
+    let receipt = agent
+        .dispatch(Request::Cancel { id: "one".into() })
+        .await
+        .unwrap();
+    assert!(receipt.stop_requested);
+    let done = until(&agent, "one", Phase::Succeeded).await;
+    assert!(done.stop_requested);
+    assert_eq!(done.output, Some(json!("clean")));
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_convergence_retries_at_next_pass_only() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let mut catalog = Catalog::new();
+    catalog
+        .resource("ensure", 1, move |_: Context, _: ()| {
+            let n = counter.fetch_add(1, SeqCst);
+            async move { if n == 0 { Err(()) } else { Ok(()) } }
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog)
+        .reconcile_interval(SECOND)
+        .build()
+        .await
+        .unwrap();
+    agent.dispatch(apply(1, Value::Null)).await.unwrap();
+    let failure = until(&agent, "quota", Phase::Failed).await;
+    assert_eq!(failure.failure, Some(Failure::Application));
+    assert_eq!(
+        agent.dispatch(apply(1, Value::Null)).await.unwrap(),
+        failure
+    );
+    assert_eq!(attempts.load(SeqCst), 1);
+    advance(SECOND).await;
+    let recovered = until(&agent, "quota", Phase::Ready).await;
+    assert!(recovered.failure.is_none());
+    assert_eq!(attempts.load(SeqCst), 2);
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bound_payload_depth_before_dispatch_and_before_recording_results() {
+    fn nested(n: usize) -> Value {
+        (0..n).fold(Value::Null, |v, _| Value::Array(vec![v]))
+    }
+    let mut catalog = Catalog::new();
+    catalog
+        .command("sum", 1, |_: Context, _: Value| async {
+            Ok::<_, ()>(nested(65))
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog).build().await.unwrap();
+    assert!(matches!(
+        agent.dispatch(run("one", nested(65))).await,
+        Err(AgentError::PayloadLimit)
+    ));
+    agent.dispatch(run("one", nested(64))).await.unwrap();
+    assert_eq!(
+        until(&agent, "one", Phase::Failed).await.failure,
+        Some(Failure::OutputLimit)
+    );
+    agent.shutdown().await.unwrap();
+}

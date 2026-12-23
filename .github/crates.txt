@@ -1,34 +1,20 @@
-# Publishable workspace crates, in dependency (topological) order.
-#
-# Source of truth for release crate order:
-#   .github/workflows/tag-publish.yml passes this file to the shared Rust release workflow.
-#   soltiHQ/actions validates the list and publishes crates sequentially.
-#
-# Dependency layout - required + optional (because publish runs with `--all-features`):
-#   solti-model       - no internal deps
-#   solti-tls         - no internal deps
-#   solti-cron        - taskvisor; no internal SDK deps
-#   solti-observe     - optional: solti-model, taskvisor
-#   solti-runner      - solti-model, taskvisor (base)
-#   solti-chain       - solti-model, solti-runner, taskvisor
-#   solti-exec        - optional: solti-model, solti-runner, taskvisor (`subprocess` feature)
-#   solti-core        - solti-model, solti-runner, taskvisor (`controller` feature)
-#   solti-control     - solti-core, solti-model, taskvisor; optional: solti-tls (`tls`)
-#   solti-prometheus  - optional: solti-runner, taskvisor (default features), solti-model,
-#                       solti-core
-#   solti             - optional umbrella over every SDK crate; publish last
-#
-# When adding a publishable crate, insert it at its correct topological position.
-# Release publication depends on this order.
-
+# Local dependency order. Publication is disabled.
+solti-runtime
 solti-model
-solti-tls
+solti-process
+solti-cli
+solti-secrets
 solti-cron
-solti-observe
 solti-runner
-solti-chain
-solti-exec
-solti-core
-solti-control
+solti-workflow
+solti-test
+solti-observe
+solti-tracing
 solti-prometheus
+solti-opentelemetry
+solti-container
+solti-agent
+solti-storage
+solti-tls
+solti-podium
 solti

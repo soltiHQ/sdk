@@ -1,44 +1,17 @@
 [package]
 name = "solti-model"
-
-description   = "Domain model types for the Solti task execution SDK: task specs, states, and identifiers."
-keywords      = ["task", "model", "spec", "types", "domain"]
-categories    = ["data-structures"]
-documentation = "https://docs.rs/solti-model"
-readme        = "README.md"
-
+description = "Versioned wire types and validated identities"
+version.workspace = true
+edition.workspace = true
 rust-version.workspace = true
-repository.workspace   = true
-homepage.workspace     = true
-version.workspace      = true
-edition.workspace      = true
-license.workspace      = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
 
-[features]
-default = ["schema"]
-schema  = ["dep:schemars"]
+[lints]
+workspace = true
 
 [dependencies]
-base64     = { workspace = true }
-bytes      = { workspace = true }
-getrandom  = { workspace = true }
-schemars   = { workspace = true, optional = true }
-serde      = { workspace = true, features = ["rc"] }
-serde_json = { workspace = true }
-serde_json_canonicalizer = { workspace = true }
-serde_path_to_error = { workspace = true }
-sha2       = { workspace = true }
-subtle     = { workspace = true }
-thiserror  = { workspace = true }
-time       = { workspace = true, features = ["formatting", "parsing"] }
-
-[dev-dependencies]
-jsonschema = { workspace = true }
-
-[[example]]
-name              = "task_manifest_schema"
-required-features = ["schema"]
-
-[package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

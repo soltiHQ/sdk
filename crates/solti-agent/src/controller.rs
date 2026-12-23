@@ -1,0 +1,441 @@
+//! One owner serializes admission, durable intent and receipts. The runtime
+//! owns attempts. A completion is observed exactly once via its handle.
+
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+use serde_json::Value;
+use solti_runtime::{AttemptError, CancelResult, Completion, Control, Handle, Runtime, TaskError};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{MissedTickBehavior, interval};
+
+use crate::catalog::Job;
+use crate::store::Record;
+use crate::{Access, Receipt};
+use crate::{
+    AgentError, Catalog, Checkpoint, Exit, Failure, Limits, Message, Phase, Reply, Request, Status,
+    Store, StoreError,
+};
+
+// Store futures may panic either during construction or while being polled.
+// Treat this like unconfirmed persistence and follow the normal drain path.
+async fn storage_operation<T>(
+    operation: &str,
+    future: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, AgentError> {
+    match AssertUnwindSafe(future).catch_unwind().await {
+        Ok(result) => result.map_err(|error| AgentError::Storage(error.into())),
+        Err(payload) => {
+            // A custom panic payload can panic in its destructor as well.
+            if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(nested);
+            }
+            let error: StoreError = format!("store {operation} panicked").into();
+            Err(AgentError::Storage(error.into()))
+        }
+    }
+}
+
+struct Active {
+    revision: Option<u64>,
+    control: Control,
+}
+
+pub(super) struct Controller<S> {
+    catalog: Catalog,
+    access: Access,
+    waiters: BTreeMap<String, watch::Sender<Option<Reply>>>,
+    limits: Limits,
+    runtime: Runtime,
+    store: S,
+    state: Checkpoint,
+    commands: usize,
+    resources: BTreeMap<String, Job>,
+    active: BTreeMap<String, Active>,
+    completions: FuturesUnordered<Handle<Value, Failure>>,
+}
+
+impl<S: Store> Controller<S> {
+    pub(super) async fn restore(
+        catalog: Catalog,
+        limits: Limits,
+        runtime: Runtime,
+        store: S,
+        access: Access,
+    ) -> Result<Self, AgentError> {
+        let checkpoint = storage_operation("load", async { store.load().await }).await?;
+        let recovering = checkpoint.is_some();
+        let mut state = checkpoint.unwrap_or_else(Checkpoint::empty);
+        let commands = state.restore(&limits)?;
+        let mut resources = BTreeMap::new();
+        for (id, record) in &state.records {
+            if matches!(record.request, Request::Apply { .. }) {
+                access.check(&record.request)?;
+                let job = catalog
+                    .prepare(&record.request, limits.payload, &access)
+                    .map_err(|_| AgentError::InvalidCheckpoint)?;
+                resources.insert(id.clone(), job);
+            }
+        }
+        let controller = Self {
+            catalog,
+            access,
+            waiters: BTreeMap::new(),
+            limits,
+            runtime,
+            store,
+            state,
+            commands,
+            resources,
+            active: BTreeMap::new(),
+            completions: FuturesUnordered::new(),
+        };
+        if recovering {
+            controller.save().await?;
+        }
+        Ok(controller)
+    }
+
+    async fn save(&self) -> Exit {
+        storage_operation("save", async { self.store.save(&self.state).await }).await
+    }
+
+    pub(super) async fn run(
+        mut self,
+        mut inbox: mpsc::Receiver<Message>,
+        stop: watch::Receiver<bool>,
+    ) -> Exit {
+        let result = self.serve(&mut inbox, stop).await;
+        inbox.close();
+        drop(inbox);
+        if let Err(error) = &result {
+            self.fail_waiters(error);
+        }
+        self.runtime.shutdown(self.limits.grace).await;
+        // A failed save left an unconfirmed mutation in memory. Never flush it
+        // on shutdown or allow any further work against it.
+        result?;
+        while let Some(done) = self.completions.next().await {
+            self.complete(done, true)?;
+        }
+        // A restored target or a revision waiting for its prior owner may
+        // never have launched. Shutdown cancelled that pending convergence,
+        // not the durable desired state; the next startup must retry it.
+        for id in self.resources.keys() {
+            let status = &mut self
+                .state
+                .records
+                .get_mut(id)
+                .ok_or(AgentError::Runtime)?
+                .status;
+            if status.phase == Phase::Running {
+                status.phase = Phase::Cancelled;
+                status.stop_requested = true;
+            }
+        }
+        if let Err(error) = self.save().await {
+            self.fail_waiters(&error);
+            return Err(error);
+        }
+        for (id, sender) in std::mem::take(&mut self.waiters) {
+            let reply = self.status(&id).and_then(|status| {
+                if status.is_settled() {
+                    Ok(status)
+                } else {
+                    Err(AgentError::Closed)
+                }
+            });
+            sender.send_replace(Some(reply));
+        }
+        Ok(())
+    }
+
+    fn fail_waiters(&mut self, error: &AgentError) {
+        for sender in std::mem::take(&mut self.waiters).into_values() {
+            sender.send_replace(Some(Err(error.clone())));
+        }
+    }
+
+    fn receipt(&mut self, status: Status, wait: bool) -> Receipt {
+        if !wait || status.is_settled() {
+            return Receipt::Snapshot(status);
+        }
+        let sender = self
+            .waiters
+            .entry(status.id)
+            .or_insert_with(|| watch::Sender::new(None));
+        Receipt::Pending(sender.subscribe())
+    }
+
+    async fn serve(
+        &mut self,
+        inbox: &mut mpsc::Receiver<Message>,
+        mut stop: watch::Receiver<bool>,
+    ) -> Exit {
+        // Consume the immediate tick explicitly so a newly accepted resource
+        // cannot run twice before its first scheduled pass.
+        let mut checks = interval(self.limits.interval);
+        checks.tick().await;
+        if *stop.borrow() || stop.has_changed().is_err() {
+            return Ok(());
+        }
+        self.reconcile()?;
+        checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            if *stop.borrow() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = stop.changed() => return Ok(()),
+                Some(done) = self.completions.next(), if !self.completions.is_empty() => {
+                    let id = done.key.as_str().to_owned();
+                    if self.complete(done, *stop.borrow())? {
+                        self.save().await?;
+                    }
+                    // Publish once per pass after durable command completion.
+                    // A late completion may instead have launched a successor.
+                    if self.waiters.contains_key(&id) {
+                        let status = self.status(&id)?;
+                        if status.is_settled() && let Some(sender) = self.waiters.remove(&id) {
+                            sender.send_replace(Some(Ok(status)));
+                        }
+                    }
+                }
+                _ = checks.tick() => {
+                    if *stop.borrow() { return Ok(()); }
+                    self.reconcile()?;
+                }
+                message = inbox.recv() => {
+                    let Some(Message { request, wait, reply: tx }) = message else { return Ok(()) };
+                    // A ready inbox can win the select concurrently with
+                    // shutdown. Check admission at the point of dispatch.
+                    if *stop.borrow() { return Ok(()); }
+                    let reply = self.dispatch(request).await;
+                    if let Err(error @ (AgentError::Storage(_) | AgentError::Runtime)) = reply {
+                        let _ = tx.send(Err(error.clone()));
+                        return Err(error);
+                    }
+                    let _ = tx.send(reply.map(|status| self.receipt(status, wait)));
+                }
+            }
+        }
+    }
+
+    fn status(&self, id: &str) -> Reply {
+        self.state
+            .records
+            .get(id)
+            .map(|r| r.status.clone())
+            .ok_or(AgentError::NotFound)
+    }
+
+    async fn dispatch(&mut self, request: Request) -> Reply {
+        self.access.check(&request)?;
+        let id = request.id().to_owned();
+        let known = self.state.records.get(&id);
+        if let Some(record) = known
+            && record.request == request
+        {
+            return Ok(record.status.clone());
+        }
+        match request {
+            Request::Status { .. } => self.status(&id),
+            Request::Cancel { .. } => {
+                let old = known.ok_or(AgentError::NotFound)?;
+                if old.status.revision.is_some() {
+                    return Err(AgentError::Conflict);
+                }
+                if let Some(active) = self.active.get(&id)
+                    && active.control.cancel(self.limits.grace) == CancelResult::Accepted
+                {
+                    let record = self.state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
+                    record.status.phase = Phase::Stopping;
+                    record.status.stop_requested = true;
+                    self.save().await?;
+                }
+                self.status(&id)
+            }
+            Request::Run { .. } => {
+                if known.is_some() {
+                    return Err(AgentError::Conflict);
+                }
+                self.command(id, request).await
+            }
+            Request::Apply { revision, .. } | Request::Remove { revision, .. } => {
+                if let Some(old) = known {
+                    let current = old.status.revision.ok_or(AgentError::Conflict)?;
+                    if revision < current {
+                        return Err(AgentError::Stale);
+                    }
+                    if revision == current {
+                        return Err(AgentError::Conflict);
+                    }
+                } else if self.state.records.len() - self.commands >= self.limits.resources {
+                    return Err(AgentError::Capacity);
+                }
+                self.set_desired(id, request, revision).await
+            }
+        }
+    }
+
+    async fn command(&mut self, id: String, request: Request) -> Reply {
+        let job = self
+            .catalog
+            .prepare(&request, self.limits.payload, &self.access)?;
+        if self.commands >= self.limits.commands {
+            let oldest = self
+                .state
+                .completed
+                .pop_front()
+                .ok_or(AgentError::Capacity)?;
+            self.state.records.remove(&oldest);
+        } else {
+            self.commands += 1;
+        }
+        let status = Status::new(id.clone(), None, Phase::Running);
+        self.state.records.insert(
+            id.clone(),
+            Record {
+                request,
+                status: status.clone(),
+            },
+        );
+        self.save().await?;
+        self.launch(id, job)?;
+        Ok(status)
+    }
+
+    async fn set_desired(&mut self, id: String, request: Request, revision: u64) -> Reply {
+        let phase = if matches!(request, Request::Apply { .. }) {
+            let job = self
+                .catalog
+                .prepare(&request, self.limits.payload, &self.access)?;
+            self.resources.insert(id.clone(), job);
+            Phase::Running
+        } else {
+            self.resources.remove(&id);
+            if self.active.contains_key(&id) {
+                Phase::Stopping
+            } else {
+                Phase::Removed
+            }
+        };
+        let status = Status::new(id.clone(), Some(revision), phase);
+        self.state.records.insert(
+            id.clone(),
+            Record {
+                request,
+                status: status.clone(),
+            },
+        );
+        self.save().await?;
+        if let Some(sender) = self.waiters.remove(&id) {
+            sender.send_replace(Some(Err(AgentError::Stale)));
+        }
+        if let Some(active) = self.active.get(&id) {
+            // Coalesce updates until the previous owner has completed cleanup.
+            // The completion handler will read the newest durable revision.
+            let _ = active.control.cancel(self.limits.grace);
+        } else if let Some(job) = self.resources.get(&id) {
+            self.launch(id, job.clone())?;
+        }
+        Ok(status)
+    }
+
+    fn launch(&mut self, id: String, job: Job) -> Exit {
+        let mut task = self.runtime.task(job, ());
+        if let Some(limit) = self.limits.timeout {
+            task = task.timeout(limit);
+        }
+        let handle = task.submit(id.clone()).map_err(|_| AgentError::Runtime)?;
+        let record = self.state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
+        let revision = record.status.revision;
+        record.status = Status::new(id.clone(), revision, Phase::Running);
+        self.active.insert(
+            id,
+            Active {
+                revision,
+                control: handle.control(),
+            },
+        );
+        self.completions.push(handle);
+        Ok(())
+    }
+
+    fn reconcile(&mut self) -> Exit {
+        let idle: Vec<_> = self
+            .resources
+            .iter()
+            .filter(|(id, _)| !self.active.contains_key(*id))
+            .map(|(id, job)| (id.clone(), job.clone()))
+            .collect();
+        for (id, job) in idle {
+            self.launch(id, job)?;
+        }
+        Ok(())
+    }
+
+    /// Command terminals need a durable save. Resource observations are
+    /// transient and rechecked on startup, including after a clean shutdown.
+    fn complete(
+        &mut self,
+        done: Completion<Value, Failure>,
+        closing: bool,
+    ) -> Result<bool, AgentError> {
+        let id = done.key.as_str().to_owned();
+        let active = self.active.remove(&id).ok_or(AgentError::Runtime)?;
+        let record = self.state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
+        if active.revision != record.status.revision {
+            if let Some(job) = self.resources.get(&id) {
+                if !closing {
+                    self.launch(id, job.clone())?;
+                }
+            } else {
+                record.status.phase = Phase::Removed;
+            }
+            return Ok(false);
+        }
+        let command = active.revision.is_none();
+        if command {
+            self.state.completed.push_back(id);
+        }
+        let status = &mut record.status;
+        status.stop_requested = done.stop_reason.is_some();
+        status.phase = match done.result {
+            Ok(value) => {
+                status.output = Some(value);
+                if command {
+                    Phase::Succeeded
+                } else {
+                    Phase::Ready
+                }
+            }
+            Err(TaskError::Cancelled { .. }) => Phase::Cancelled,
+            Err(TaskError::Interrupted) => Phase::Interrupted,
+            Err(error) => {
+                status.failure = Some(classify(error));
+                Phase::Failed
+            }
+        };
+        Ok(command)
+    }
+}
+
+fn classify(error: TaskError<Failure>) -> Failure {
+    match error {
+        TaskError::Failed {
+            error: AttemptError::Task { error, .. },
+            ..
+        } => error,
+        TaskError::Failed {
+            error: AttemptError::Timeout { .. },
+            ..
+        } => Failure::Timeout,
+        TaskError::Failed {
+            error: AttemptError::Panicked { .. },
+            ..
+        } => Failure::Panicked,
+        _ => Failure::Runtime,
+    }
+}

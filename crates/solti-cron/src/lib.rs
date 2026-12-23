@@ -1,27 +1,53 @@
-//! Calendar scheduling for Taskvisor tasks.
+//! UTC cron triggers for a caller-owned loop. A trigger never spawns work.
+//! Waiting again schedules the next future occurrence, skipping missed runs.
+//! Use `tokio::select!` or `Context::run_until_cancelled` to stop waiting.
 //!
-//! [`CronSchedule`] parses five-field cron expressions, or six fields with seconds,
-//! in an explicit IANA timezone. [`CronTask`] runs an existing [`taskvisor::TaskRef`]
-//! sequentially at future occurrences, inside one supervised attempt.
-//! Taskvisor retains ownership of admission, retries, cancellation, and shutdown.
-//! This crate does not spawn background workers or persist schedules.
+//! ```
+//! use solti_cron::{Cron, Timestamp};
+//! let schedule: Cron = "0 4 * * *".parse()?;
+//! let now = Timestamp::now();
+//! assert!(schedule.next_after(now)? > now);
+//! # Ok::<_, solti_cron::Error>(())
+//! ```
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
+pub use croner::errors::CronError as Error;
+pub use jiff::Timestamp;
+use std::{str::FromStr, time::Duration};
 
-/// UTC calendar instants accepted and returned by the schedule API.
-pub use chrono::{DateTime, Utc};
-/// IANA timezone identifiers used by [`CronSchedule`].
-pub use chrono_tz::Tz;
+/// Parsed cron expression, with optional seconds and year. All dates use UTC.
+#[derive(Debug, Clone)]
+pub struct Cron(croner::Cron);
 
-mod error;
-pub use error::CronError;
-mod schedule;
-pub use schedule::CronSchedule;
-mod task;
-pub use task::CronTask;
+impl FromStr for Cron {
+    type Err = Error;
 
-/// Compiles runnable README examples as doctests.
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
+    fn from_str(pattern: &str) -> Result<Self, Self::Err> {
+        pattern.parse().map(Self)
+    }
+}
+
+impl Cron {
+    /// Finds the first matching instant strictly after `time`.
+    ///
+    /// # Errors
+    /// Fails if there is no further occurrence in the supported calendar.
+    pub fn next_after(&self, time: Timestamp) -> Result<Timestamp, Error> {
+        self.0
+            .find_next_occurrence(&time.to_zoned(jiff::tz::TimeZone::UTC), false)
+            .map(|t| t.timestamp())
+    }
+
+    /// Waits for the next scheduled instant and returns its planned time.
+    /// Cancel-safe. Rechecks the wall clock at least once a minute so that
+    /// clock adjustments cannot trigger an early run or a long stale sleep.
+    ///
+    /// # Errors
+    /// Returns the same calendar errors as [`Self::next_after`].
+    pub async fn tick(&self) -> Result<Timestamp, Error> {
+        let next = self.next_after(Timestamp::now())?;
+        while let Ok(wait) = Duration::try_from(next - Timestamp::now()) {
+            tokio::time::sleep(wait.min(Duration::from_secs(60))).await;
+        }
+        Ok(next)
+    }
+}
