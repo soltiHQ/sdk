@@ -222,8 +222,8 @@ impl Engine {
         result.map_err(|_| Error::Owner)?
     }
 
-    /// Generated names requiring manual verification. Admission closes after
-    /// the first uncertain invocation, bounding this list by the slot count.
+    /// Names of containers with a verified ID whose removal could not be
+    /// confirmed. A failed create can leave a labelled object outside this list.
     pub fn unresolved(&self) -> Vec<String> {
         self.unresolved
             .lock()
@@ -234,7 +234,8 @@ impl Engine {
     /// Waits for all owners to finish cleanup. Stop dispatching before draining.
     ///
     /// # Errors
-    /// Returns [`Error::Unresolved`] if a container may still exist on the host.
+    /// Returns [`Error::Unresolved`] if removal of a known ID is unconfirmed.
+    /// Success does not rule out objects left by failed create requests.
     pub async fn drain(&self) -> Result<(), Error> {
         let _all = self
             .slots

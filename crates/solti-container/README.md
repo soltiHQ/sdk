@@ -48,7 +48,20 @@ Only an exact local operation name comes from a caller. Keep the executable, env
 - Cancellation and attachment failures trigger a [stop](https://docs.docker.com/reference/cli/docker/container/stop/) with a five-second grace. The adapter then requests [forced removal](https://docs.docker.com/reference/cli/docker/container/rm/) with anonymous-volume cleanup by full ID, even after a failed stop. A successful invocation also waits for removal.
 - If removal fails, the owner retries once with the same full ID. A successful retry preserves the workload result. If both attempts fail, the owner returns `Error::Cleanup` and blocks new admissions.
 - Each control command has a separate 15-second execution timeout, followed by process cleanup. Cancellation during creation waits for a verified ID. Once attachment completes, inspection and cleanup continue independently of cancellation.
-- Dropping the caller requests cancellation. The owner retains the slot until cleanup completes. Stop admissions and await `engine.drain()` while Tokio is alive. Inconclusive creation or removal records the generated name in `engine.unresolved()` and closes admission. Verify daemon state before replacing this engine. The adapter never deletes by an unverified name.
+- Dropping the caller requests cancellation. The owner retains the slot until cleanup completes. Stop admissions and await `engine.drain()` while Tokio is alive. Inconclusive removal of a verified ID records the generated name in `engine.unresolved()` and closes admission. Verify daemon state before replacing this engine. The adapter never deletes by an unverified name.
+
+## Failed creation
+
+An unconfirmed create returns `Error::Create` with its generated name.
+The engine never starts that object. The next invocation uses a fresh name.
+Both `drain()` and `unresolved()` track removal only after a verified ID.
+A delayed request can leave an unstarted object even after a successful drain.
+These objects can accumulate beyond the number of active slots.
+
+Every create sets `io.solti.managed=true`. Inspect candidates on the host with
+`docker ps -a --filter label=io.solti.managed=true --filter status=created`.
+The results can include objects from another engine and active creates awaiting
+start. Verify ownership and inactivity independently before cleanup.
 
 ## Operational limits
 

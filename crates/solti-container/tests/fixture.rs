@@ -14,7 +14,11 @@ id=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 case "$2" in
     create)
         [ "$3" = --name ] || exit 92
-        if [ "$TEST_MODE" = invalid ]; then echo '--bad-id'; exit 0; fi
+        if [ ! -f attempted-create ]; then
+            : >attempted-create
+            if [ "$TEST_MODE" = invalid ]; then echo '--bad-id'; exit 0; fi
+            if [ "$TEST_MODE" = refused ]; then exit 1; fi
+        fi
         if [ "$TEST_MODE" = slow-create ]; then
             echo ready >ready
             /bin/sleep 0.3
@@ -150,6 +154,7 @@ async fn isolation_and_real_container_exit_are_visible() {
     let log = calls(&dir);
     let create = log.lines().next().unwrap();
     for flag in [
+        "--label=io.solti.managed=true",
         "--pull=never",
         "--network=none",
         "--read-only",
@@ -234,25 +239,32 @@ async fn transient_removal_failure_retries_once_and_preserves_output() {
 }
 
 #[tokio::test]
-async fn uncertain_identity_or_cleanup_closes_admission_and_retains_recovery_name() {
-    for mode in ["invalid", "leak"] {
+async fn unconfirmed_create_never_starts_and_leaves_admission_open() {
+    for mode in ["invalid", "refused"] {
         let (dir, engine) = setup(mode, Limits::default());
-        let error = engine.run("probe").await.unwrap_err();
-        let name = match error {
-            Error::Create { name, .. } if mode == "invalid" => {
-                assert_eq!(calls(&dir).lines().count(), 1);
-                name
-            }
-            Error::Cleanup { name, .. } if mode == "leak" => {
-                assert_eq!(calls(&dir).matches("container rm ").count(), 2);
-                name
-            }
-            unexpected => panic!("{unexpected}"),
+        let Err(Error::Create { name, .. }) = engine.run("probe").await else {
+            panic!("expected an unconfirmed create");
         };
         assert!(name.starts_with("solti-"));
         assert!(calls(&dir).contains(&name));
-        assert_eq!(engine.unresolved(), [name]);
-        assert!(matches!(engine.run("probe").await, Err(Error::Unresolved)));
-        assert!(matches!(engine.drain().await, Err(Error::Unresolved)));
+        assert_eq!(calls(&dir).lines().count(), 1);
+        assert!(engine.unresolved().is_empty());
+        engine.drain().await.unwrap();
+        engine.run("probe").await.unwrap().check().unwrap();
+        assert_eq!(calls(&dir).matches(&name).count(), 1);
     }
+}
+
+#[tokio::test]
+async fn unconfirmed_removal_closes_admission_and_retains_recovery_name() {
+    let (dir, engine) = setup("leak", Limits::default());
+    let Err(Error::Cleanup { name, .. }) = engine.run("probe").await else {
+        panic!("expected an unconfirmed removal");
+    };
+    assert!(name.starts_with("solti-"));
+    assert!(calls(&dir).contains(&name));
+    assert_eq!(calls(&dir).matches("container rm ").count(), 2);
+    assert_eq!(engine.unresolved(), [name]);
+    assert!(matches!(engine.run("probe").await, Err(Error::Unresolved)));
+    assert!(matches!(engine.drain().await, Err(Error::Unresolved)));
 }

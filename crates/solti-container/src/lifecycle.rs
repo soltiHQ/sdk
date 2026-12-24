@@ -12,6 +12,7 @@ fn create(cli: &Command, template: &Template, name: &str) -> Command {
     cli.clone()
         .args(["container", "create", "--name", name])
         .args([
+            "--label=io.solti.managed=true",
             "--pull=never",
             "--network=none",
             "--read-only",
@@ -97,22 +98,15 @@ pub(super) async fn run(
     if stop.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
         return Err(Error::Cancelled);
     }
-    // Never remove by a guessed name or parse a partial ID after failure.
-    // Keep a recovery name from before create until explicit confirmation.
-    lease.cleanup.armed = true;
-    let response = match checked(create(&cli, &template, &lease.name)).await {
-        Ok(output) => output,
-        Err(e @ ProcessError::Spawn(_)) => {
-            lease.cleanup.armed = false;
-            return Err(Error::Process(e));
-        }
-        Err(e) => {
-            return Err(Error::Create {
+    let response = checked(create(&cli, &template, &lease.name))
+        .await
+        .map_err(|e| match e {
+            ProcessError::Spawn(_) => Error::Process(e),
+            _ => Error::Create {
                 name: lease.name.clone(),
                 source: Some(e),
-            });
-        }
-    };
+            },
+        })?;
     let id = line(&response)
         .filter(|s| full_id(s))
         .ok_or_else(|| Error::Create {
@@ -120,6 +114,9 @@ pub(super) async fn run(
             source: None,
         })?;
     let stop = lease.cleanup.until_stopped(stop);
+    // Only a verified ID permits start. Arm before the daemon can run work,
+    // even if the start response is lost.
+    lease.cleanup.armed = true;
     let result = start(&cli, &template, id, stop).await;
     if result.is_err() {
         // Try graceful daemon shutdown first. Always attempt forced removal,
