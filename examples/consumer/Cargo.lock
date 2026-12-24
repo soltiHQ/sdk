@@ -370,7 +370,6 @@ dependencies = [
  "solti-runner",
  "solti-runtime",
  "solti-test",
- "solti-workflow",
 ]
 
 [[package]]
@@ -447,6 +446,7 @@ name = "solti-runtime"
 version = "0.1.0-alpha.1"
 dependencies = [
  "tenure",
+ "thiserror",
 ]
 
 [[package]]
@@ -456,14 +456,6 @@ dependencies = [
  "solti-process",
  "solti-runtime",
  "tokio",
-]
-
-[[package]]
-name = "solti-workflow"
-version = "0.1.0-alpha.1"
-dependencies = [
- "solti-runtime",
- "thiserror",
 ]
 
 [[package]]

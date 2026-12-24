@@ -44,7 +44,7 @@ SDK использует [Tenure 0.0.2](https://crates.io/crates/tenure/0.0.2) �
 | Метрики с ограниченными метками | `solti-prometheus` · `Prometheus::encode` | [текстовый экспорт](../crates/solti/tests/observation.rs) | Прошло, HTTP-сервер задаёт приложение |
 | Экспорт в переданный Meter | `solti-opentelemetry` · `OpenTelemetry::new` | [InMemoryMetricExporter и сверка с Prometheus](../crates/solti-opentelemetry/tests/metrics.rs) | Прошло внутри процесса |
 | Срабатывание расписания | `solti-cron` · `Cron::next_after/tick` | [календарь, отмена и реальные часы UTC](../crates/solti-cron/tests/schedule.rs) | Прошло |
-| Последовательные шаги в одном слоте | `solti-workflow` · `then` | [ошибки и отмена между шагами](../crates/solti-workflow/tests/inline.rs) | Прошло |
+| Последовательные шаги в одном слоте | `solti-runtime` · `workflow::then` | [ошибки и отмена между шагами](../crates/solti-runtime/src/workflow/tests.rs) | Прошло |
 | Контейнер по локальному шаблону, бюджет и очистка | `solti-container` · `Engine::allow/run_until/drain` | [неоднозначные ошибки CLI](../crates/solti-container/tests/fixture.rs), [Docker](../crates/solti-container/tests/engine.rs) | Запуск и таймаут проверены на Docker, ошибки на тестовом CLI |
 | Клиент Podium со сменным транспортом | `solti-podium` · `Transport`, `Session`, `Registration` | [потеря подтверждения](../crates/solti-podium/tests/session.rs), [телеметрия](../crates/solti-podium/tests/registration.rs) | Тестовый транспорт, сервер отсутствует |
 | HTTPS и взаимная аутентификация | `solti-tls` · `ClientTls`, `Identity` и `solti-podium::Http` | [локальный TLS-сервер](../crates/solti-podium/tests/http.rs) | Реальные TLS и mTLS на loopback |

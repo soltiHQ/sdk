@@ -14,7 +14,6 @@ members = [
     "crates/solti-cron",
     "crates/solti-container",
     "crates/solti-prometheus",
-    "crates/solti-workflow",
     "crates/solti-storage",
     "crates/solti-observe",
     "crates/solti-opentelemetry",
@@ -33,14 +32,13 @@ publish = false
 [workspace.dependencies]
 solti-model = { path = "crates/solti-model" }
 solti-runner = { path = "crates/solti-runner" }
-solti-cli = { path = "crates/solti-cli" }
+solti-cli = { path = "crates/solti-cli", default-features = false }
 solti-secrets = { path = "crates/solti-secrets" }
 solti-test = { path = "crates/solti-test" }
 solti-tls = { path = "crates/solti-tls" }
 solti-cron = { path = "crates/solti-cron" }
 solti-container = { path = "crates/solti-container" }
 solti-prometheus = { path = "crates/solti-prometheus" }
-solti-workflow = { path = "crates/solti-workflow" }
 solti-storage = { path = "crates/solti-storage" }
 solti-observe = { path = "crates/solti-observe" }
 solti-opentelemetry = { path = "crates/solti-opentelemetry" }

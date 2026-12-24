@@ -2,6 +2,15 @@
 
 A common command line for application-owned agents. The crate does not start a runtime, register workloads or depend on a control-plane API.
 
+On Unix, enable `signal` on the `solti` facade or disable default features
+on `solti-cli` to use shutdown signals alone. Call `shutdown_signal()?` inside
+Tokio before starting the agent. It registers SIGINT and SIGTERM immediately
+and returns a future that completes on either signal.
+
+The facade's `cli` feature and this crate's default `commands` feature include
+`Cli`, `read_json` and `MAX_CONFIG_BYTES`. If you disabled default features
+and use these items, enable `commands` explicitly.
+
 ```rust,no_run
 use std::{io, path::Path};
 use serde::Deserialize;
@@ -52,4 +61,4 @@ Each configured mode takes `--config PATH` and calls the same preparation functi
 | `agent --config PATH` or `run --config PATH` | Start the application |
 | `version`, `--version`, `-V` | Show the application name and version, without preparation |
 
-Version queries require `parse_with_version`. The shorter `parse().run(prepare, check, serve)` form has no version flag and uses the check callback for discovery. Unix applications can register SIGINT and SIGTERM listeners with `shutdown_signal()` before creating the agent.
+Version queries require `parse_with_version`. The shorter `parse().run(prepare, check, serve)` form has no version flag and uses the check callback for discovery.

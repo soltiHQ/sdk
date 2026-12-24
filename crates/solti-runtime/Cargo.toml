@@ -13,12 +13,14 @@ workspace = true
 
 [dependencies]
 tenure.workspace = true
+thiserror = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
 [features]
 default = []
 test-util = ["tenure/test-util"]
 tracing = ["dep:tracing"]
+workflow = ["dep:thiserror"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }

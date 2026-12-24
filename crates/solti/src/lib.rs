@@ -32,7 +32,7 @@ pub use solti_runner as runner;
 pub mod process;
 #[cfg(feature = "agent")]
 pub use solti_agent::{Agent, Catalog};
-#[cfg(feature = "cli")]
+#[cfg(feature = "signal")]
 pub use solti_cli as cli;
 #[cfg(feature = "container")]
 pub mod container;
@@ -47,6 +47,8 @@ pub use solti_opentelemetry as opentelemetry;
 pub use solti_podium as podium;
 #[cfg(feature = "prometheus")]
 pub use solti_prometheus as prometheus;
+#[cfg(feature = "workflow")]
+pub use solti_runtime::workflow;
 #[cfg(feature = "secrets")]
 pub use solti_secrets as secrets;
 #[cfg(feature = "storage")]
@@ -57,6 +59,4 @@ pub use solti_test as test_util;
 pub use solti_tls as tls;
 #[cfg(feature = "tracing")]
 pub use solti_tracing as logging;
-#[cfg(feature = "workflow")]
-pub use solti_workflow as workflow;
 pub mod metrics;

@@ -3,18 +3,19 @@
 //! the first step, so use replay-safe operations when enabling retries.
 //!
 //! ```
-//! use solti_workflow::then;
-//! use solti_runtime::{Context, Workload, test_util::TestContext};
+//! use solti_runtime::{Context, Runtime, workflow::then};
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() {
 //! let parse = |_: Context, s: String| async move { s.parse::<u32>() };
 //! let double = |_: Context, n: u32| async move { Ok::<_, ()>(2 * u64::from(n)) };
-//! let ctx = TestContext::new("demo").next_attempt();
-//! assert_eq!(then(parse, double).run(ctx, "21".into()).await.unwrap(), 42);
+//! let runtime = Runtime::new().unwrap();
+//! let task = runtime.submit("demo", then(parse, double), "21".to_owned()).unwrap();
+//! assert_eq!(task.await.result.unwrap(), 42);
+//! runtime.shutdown(std::time::Duration::ZERO).await;
 //! # }
 //! ```
 
-use solti_runtime::{Context, Workload};
+use crate::{Context, Workload};
 
 /// A failure at a specific boundary. The original error is preserved.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -66,3 +67,6 @@ where
         self.1.run(ctx, value).await.map_err(Error::Second)
     }
 }
+
+#[cfg(test)]
+mod tests;

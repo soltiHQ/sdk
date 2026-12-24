@@ -38,6 +38,8 @@ pub use output::{Output, OutputSink, Record, Stream};
 
 #[cfg(any(feature = "test-util", test))]
 pub mod test_util;
+#[cfg(feature = "workflow")]
+pub mod workflow;
 
 /// A reusable operation over typed input. No serialization is required.
 ///

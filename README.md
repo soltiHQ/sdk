@@ -72,13 +72,14 @@ schedules an inline two-step check with a shared cancellation context.
 | [solti-runner](crates/solti-runner) | `runner` | `Runner::submit`, `Admission`, `Job::wait` |
 | [solti-process](crates/solti-process) | `process` | `Command`, `Allowlist`, `Local`, `Executor`, `process::run_with` and `inspect_with` |
 | [solti-cron](crates/solti-cron) | `cron` | `Cron::next_after` and `tick` in UTC |
-| [solti-workflow](crates/solti-workflow) | `workflow` | `then(first, second)` as a workload |
+| [solti-runtime](crates/solti-runtime/src/workflow.rs) | `workflow` | `workflow::then(first, second)` as a workload |
 | [solti-container](crates/solti-container) | `container` | `Engine::allow`, `Engine::run_until`, `container::run` with an agent context |
 | [solti-model](crates/solti-model) | `model` | `Request`, `Status::decode_output` and validated IDs |
 | [solti-agent](crates/solti-agent) | `agent`, `schema` | `Catalog`, `Agent::dispatch_and_wait`, `Store` and local authorization |
 | [solti-storage](crates/solti-storage) | `storage`, `sqlite` | `FileStore` and `SqliteStore` |
 | [solti-secrets](crates/solti-secrets) | `secrets` | `Provider::load`, `File`, `Env`, `Secret` |
-| [solti-cli](crates/solti-cli) | `cli` | `Cli::run_with`, `read_json`, Unix `shutdown_signal` |
+| [solti-cli](crates/solti-cli) | `signal` | Unix `cli::shutdown_signal` |
+| [solti-cli](crates/solti-cli) | `cli` | `Cli::run_with`, `read_json` and `signal` |
 | [solti-observe](crates/solti-observe) | built in | `observe::output`, `History`, `Observer` |
 | [solti-tracing](crates/solti-tracing) | `tracing`, `json-logs`, `journald` | `logging::Logger` and `logging::Events` |
 | [solti-prometheus](crates/solti-prometheus) | `prometheus` | `metrics::Prometheus` with a private registry |
@@ -91,6 +92,22 @@ Applications own Tokio, external services and credentials. A local command
 template authorizes its entire executable and fixed argument list. Expose
 only typed, validated inputs to remote callers. Keep operation selection,
 paths, environment and permissions within the host's trust boundary.
+
+### Signals and inline workflows
+
+On Unix, enable `signal` to call `solti::cli::shutdown_signal()` without
+pulling in the command parser. Enable `cli` if you also need `Cli` or
+`read_json`. The `workflow` feature keeps the existing
+`solti::workflow::{then, Error}` imports.
+
+If you depend on individual crates, update the following direct dependencies.
+
+- With `solti-cli` and `default-features = false`, add `features = ["commands"]`
+  to keep argument parsing and JSON configuration. The default configuration
+  already includes `commands`.
+- Replace `solti-workflow` with `solti-runtime`, enable its `workflow` feature
+  and change imports from `solti_workflow::{then, Error}` to
+  `solti_runtime::workflow::{then, Error}`.
 
 ## Check a standalone worker
 

@@ -6,7 +6,6 @@ solti-cli
 solti-secrets
 solti-cron
 solti-runner
-solti-workflow
 solti-test
 solti-observe
 solti-tracing

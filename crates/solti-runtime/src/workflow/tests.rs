@@ -1,6 +1,6 @@
 //! Inline composition under a single permit.
-use solti_runtime::{Config, Context, Runtime, Workload, test_util::TestContext};
-use solti_workflow::{Error, then};
+use super::{Error, then};
+use crate::{Config, Context, Runtime, Workload, test_util::TestContext};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;

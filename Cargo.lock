@@ -1947,7 +1947,6 @@ dependencies = [
  "solti-test",
  "solti-tls",
  "solti-tracing",
- "solti-workflow",
  "tempfile",
  "tokio",
  "tracing",
@@ -2087,6 +2086,7 @@ name = "solti-runtime"
 version = "0.1.0-alpha.1"
 dependencies = [
  "tenure",
+ "thiserror",
  "tokio",
  "tracing",
 ]
@@ -2141,15 +2141,6 @@ dependencies = [
  "tracing",
  "tracing-journald",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "solti-workflow"
-version = "0.1.0-alpha.1"
-dependencies = [
- "solti-runtime",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
