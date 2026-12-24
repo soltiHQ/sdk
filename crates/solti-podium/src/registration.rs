@@ -33,8 +33,11 @@ pub struct Heartbeat {
     pub sequence: u64,
     /// Admission at sampling time, or `offline` during final disconnect.
     pub readiness: Readiness,
-    /// Number of local submissions at sampling time.
+    /// Local submissions at sampling time, including those waiting for a slot.
     pub active: usize,
+    /// All attempt slots were occupied at sampling time. Pulls can continue.
+    #[serde(default)]
+    pub saturated: bool,
     /// Cumulative queue overflow, oversize and discarded records.
     pub dropped: u64,
     /// Bounded output batch. Retries reuse the original batch.
@@ -92,12 +95,14 @@ impl Registration {
                 }
                 dropped = feed.dropped();
             }
+            let (active, saturated) = agent.submission_load();
             Heartbeat {
                 agent_id: self.agent_id.clone(),
                 session: self.session.clone(),
                 sequence: self.sequence,
                 readiness,
-                active: agent.snapshot().submissions.len(),
+                active,
+                saturated,
                 dropped,
                 records,
             }

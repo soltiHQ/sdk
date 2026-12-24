@@ -260,7 +260,7 @@ pub enum Phase {
     Failed,
     /// A command or convergence pass was stopped before completion.
     Cancelled,
-    /// The latest convergence check succeeded.
+    /// The last completed check of this revision succeeded. A recheck may be underway.
     Ready,
     /// No longer managed. A revision watermark remains.
     Removed,
@@ -336,8 +336,8 @@ impl Status {
             .map_err(|_| ModelError::Decoding)
     }
 
-    /// Check whether this command or current reconciliation pass has finished.
-    /// A later periodic pass can transition a resource back to running.
+    /// Check whether this snapshot contains a settled observation.
+    /// The same resource revision can be undergoing a periodic recheck.
     pub fn is_settled(&self) -> bool {
         !matches!(self.phase, Phase::Running | Phase::Stopping)
     }

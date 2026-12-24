@@ -23,10 +23,18 @@ agent.shutdown().await?;
 
 ## Admission and results
 
-- `dispatch` returns a receipt. `status(id)` reads the current snapshot.
-- `wait_for(id)` subscribes to an existing command or convergence pass.
-  `dispatch_and_wait` binds that observer during admission, preserving its
-  result across command eviction. A superseding revision returns `Stale`.
+- `dispatch` returns a receipt. `status(id)` reads the retained status without
+  waiting for completion. A new revision or restored resource starts in
+  `Running` without a result. During a periodic recheck of the same revision,
+  `status` keeps the last `Ready` with its output or `Failed` with its failure.
+  A stalled check can leave that result visible indefinitely.
+- `wait_for(id)` waits for the command or resource pass active when the
+  controller handles the request, including queueing and managed cleanup.
+  Even when `status.is_settled()` is true, a recheck can be in progress.
+  Between passes, `wait_for` returns the retained status immediately.
+- `dispatch_and_wait` attaches the observer during admission, preserving its
+  result across command eviction. Repeating the same `Apply` waits for any
+  current pass. A superseding revision returns `Stale` to existing waiters.
   Dropping the future detaches the observer. Cancel or remove explicitly.
 - Commands run once per retained ID. At the limit an incoming command can
   evict the oldest completed command. Active commands retain their slots.
@@ -47,7 +55,11 @@ agent.shutdown().await?;
   idempotent. `Remove` stops management and retains a revision watermark in
   the resource budget. Express destructive cleanup as an explicit target.
 - `is_ready()` checks whether the local inbox is open and has capacity.
-  Observe controller failure with `wait()`. Await `shutdown()` for the drain
+  `is_saturated()` takes a fresh Tenure snapshot and checks whether running
+  attempts fill `max_concurrent_attempts`. Queued work does not count.
+  Both methods can return true. The agent can still accept work, status
+  queries and cancellations while all attempts are busy.
+- Observe controller failure with `wait()`. Await `shutdown()` for the drain
   and final checkpoint. A stopped workload can return a successful result
   during cleanup. Inspect `stop_requested` alongside its phase. Pending passes
   cancelled by shutdown keep their desired revision for the next startup.

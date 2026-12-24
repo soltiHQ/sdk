@@ -217,7 +217,8 @@ impl<S: Store> Controller<S> {
     }
 
     fn receipt(&mut self, status: Status, wait: bool) -> Receipt {
-        if !wait || status.is_settled() {
+        // A published observation can coexist with an active recheck.
+        if !wait || !self.active.contains_key(&status.id) {
             return Receipt::Snapshot(status);
         }
         let sender = self
@@ -443,14 +444,16 @@ impl<S: Store> Controller<S> {
             None => self.runtime.submit(id.clone(), job, cleanup),
         }
         .map_err(|_| AgentError::Runtime)?;
-        let record = self
+        // New revisions and restored resources already start in Running.
+        // A periodic check keeps this revision's last completed observation.
+        let revision = self
             .state
-            .make_mut()
+            .0
             .records
-            .get_mut(&id)
-            .ok_or(AgentError::Runtime)?;
-        let revision = record.status.revision;
-        record.status = Status::new(id.clone(), revision, Phase::Running);
+            .get(&id)
+            .ok_or(AgentError::Runtime)?
+            .status
+            .revision;
         self.active.insert(
             id,
             Active {
@@ -519,6 +522,8 @@ impl<S: Store> Controller<S> {
             state.completed.push_back(id);
         }
         let status = &mut record.status;
+        status.output = None;
+        status.failure = None;
         status.stop_requested = done.stop_reason.is_some();
         status.phase = match done.result {
             Ok(value) => {

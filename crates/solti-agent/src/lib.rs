@@ -91,6 +91,7 @@ pub struct Agent {
     exit: watch::Receiver<Option<Exit>>,
     capabilities: Arc<[Capability]>,
     runtime: Runtime,
+    max_concurrent_attempts: usize,
     payload_limit: usize,
 }
 
@@ -121,6 +122,28 @@ impl Agent {
         !*self.stop.borrow() && !self.requests.is_closed() && self.requests.capacity() > 0
     }
 
+    /// Whether running attempts fill the [configured limit](AgentBuilder::max_concurrent_attempts).
+    ///
+    /// Takes a fresh [snapshot](Self::snapshot) and counts running attempts
+    /// across commands and resources. Queued work does not count. This measures
+    /// load only. A saturated agent can still be [ready](Self::is_ready) to
+    /// accept requests, including status queries and cancellations.
+    pub fn is_saturated(&self) -> bool {
+        let (_, saturated) = self.submission_load();
+        saturated
+    }
+
+    /// Sample (active submissions, saturation) together for Podium heartbeats.
+    #[doc(hidden)]
+    pub fn submission_load(&self) -> (usize, bool) {
+        let submissions = self.snapshot().submissions;
+        let running = submissions
+            .iter()
+            .filter(|s| s.phase == observe::Phase::Running)
+            .count();
+        (submissions.len(), running >= self.max_concurrent_attempts)
+    }
+
     /// Registered operations in stable name and version order.
     pub fn capabilities(&self) -> &[Capability] {
         &self.capabilities
@@ -148,7 +171,12 @@ impl Agent {
         self.send(request, false).await
     }
 
-    /// Read one currently retained command or resource snapshot.
+    /// Read the retained status without waiting for work to finish.
+    ///
+    /// A new or restored resource starts in [`Phase::Running`] without a result.
+    /// During a periodic recheck, the same revision keeps its last completed
+    /// [`Phase::Ready`] and output or [`Phase::Failed`] and failure. The result
+    /// can become stale. Use [`Self::wait_for`] to await the current pass.
     ///
     /// # Errors
     /// Returns [not found](AgentError::NotFound) for unknown or evicted IDs,
@@ -159,7 +187,12 @@ impl Agent {
             .await
     }
 
-    /// Wait for the current command or convergence pass without polling.
+    /// Wait for the command or resource pass active when the controller
+    /// handles this request, including time in the queue and managed cleanup.
+    ///
+    /// During a recheck this waits for a fresh result even when [`Self::status`]
+    /// shows a settled result. Between passes it returns the retained status
+    /// without waiting for the next scheduled check.
     ///
     /// # Errors
     /// Returns [stale](AgentError::Stale) if a newer revision supersedes the
@@ -433,6 +466,7 @@ impl<S: Store> AgentBuilder<S> {
             stop,
             exit,
             runtime: runtime.clone(),
+            max_concurrent_attempts: limits.attempts,
             payload_limit: limits.payload,
             capabilities: self.catalog.capabilities().into(),
         };

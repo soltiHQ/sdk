@@ -154,12 +154,18 @@ agent-scoped credentials. Outstanding reports and transport backoff delay
 heartbeats. This protocol does not promise a fixed heartbeat interval.
 
 ```json
-{"agent_id":"worker-1","session":"11735f08d4974044bfac12934e831a27","sequence":1,"readiness":"ready","active":0,"dropped":0,"records":[],"capabilities":[]}
+{"agent_id":"worker-1","session":"11735f08d4974044bfac12934e831a27","sequence":1,"readiness":"ready","active":0,"saturated":false,"dropped":0,"records":[],"capabilities":[]}
 ```
 
 - `Session::readiness()` returns a watch receiver showing the latest local
   connection state. `ready` samples local admission after a successful exchange.
-  Query job state independently using `status`.
+  Query job state independently using `status`. During a periodic recheck
+  this returns the last completed result for the same resource revision.
+- `active` counts local submissions, including those waiting for a slot.
+  `saturated` reports whether running attempts fill the configured limit
+  in the same snapshot. A ready, saturated agent keeps pulling deliveries,
+  including `status` and `cancel`. New work can queue until a slot opens.
+  Older heartbeats without `saturated` decode with a default of `false`.
 - Output forwarding is disabled until explicitly connected. The synchronous
   sanitizer chooses safe UTF-8 text or returns `None` to omit a record.
   Keep it fast and nonblocking. Job keys, attempt, execution number, revision,

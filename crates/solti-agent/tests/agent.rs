@@ -193,8 +193,10 @@ async fn active_commands_are_never_evicted_and_cancel_releases_a_permit() {
         .build()
         .await
         .unwrap();
+    assert!(!agent.is_saturated());
     agent.dispatch(run("one", json!(1))).await.unwrap();
     assert_eq!(started.recv().await, Some(1));
+    assert!(agent.is_saturated());
     agent.dispatch(run("two", json!(2))).await.unwrap();
     assert!(matches!(
         agent.dispatch(run("three", json!(3))).await,
@@ -211,6 +213,7 @@ async fn active_commands_are_never_evicted_and_cancel_releases_a_permit() {
     until(&agent, "one", Phase::Cancelled).await;
     assert_eq!(agent.dispatch(stop).await.unwrap().phase, Phase::Cancelled);
     until(&agent, "two", Phase::Succeeded).await;
+    assert!(!agent.is_saturated());
     let (a, b) = tokio::join!(agent.shutdown(), agent.shutdown());
     a.unwrap();
     b.unwrap();
@@ -273,14 +276,12 @@ async fn periodic_checks_repair_drift_and_release_capacity_between_attempts() {
         unit
     );
     assert_eq!(actual.swap(9, SeqCst), 7);
+    let (_, mut events) = agent.subscribe();
     advance(SECOND).await;
-    for _ in 0..32 {
-        if actual.load(SeqCst) == 7 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    let refreshed = until(&agent, "quota", Phase::Ready).await;
+    timeout(SECOND, events.recv()).await.unwrap().unwrap();
+    let refreshed = agent.wait_for("quota").await.unwrap();
+    assert_eq!(actual.load(SeqCst), 7);
+    assert_eq!(refreshed.phase, Phase::Ready);
     assert_eq!(refreshed.output, Some(json!(9)));
     assert_eq!(refreshed.revision, Some(1));
     assert_eq!(*output.lock().unwrap(), vec![("quota".into(), Some(1)); 2]);
@@ -312,6 +313,56 @@ async fn periodic_checks_repair_drift_and_release_capacity_between_attempts() {
     assert_eq!(until(&agent, "quota", Phase::Ready).await.revision, Some(4));
     assert_eq!(actual.load(SeqCst), 10);
     agent.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn rechecks_preserve_status_until_waiters_receive_the_new_result() -> Result<(), AgentError> {
+    let (started, mut passes) = mpsc::unbounded_channel();
+    let mut catalog = Catalog::new();
+    catalog.resource("ensure", 1, move |_: Context, _: ()| {
+        let (finish, result) = tokio::sync::oneshot::channel::<Result<u32, ()>>();
+        started.send(finish).unwrap();
+        async move { result.await.unwrap() }
+    })?;
+    let agent = Agent::builder(catalog)
+        .reconcile_interval(10 * SECOND)
+        .build()
+        .await?;
+    let request = apply(1, Value::Null);
+    let mut last = agent.dispatch(request.clone()).await?;
+    assert_eq!(last.phase, Phase::Running);
+
+    for (result, phase, output, failure) in [
+        (Ok(1), Phase::Ready, Some(json!(1)), None),
+        (Err(()), Phase::Failed, None, Some(Failure::Application)),
+        (Ok(3), Phase::Ready, Some(json!(3)), None),
+    ] {
+        let finish = timeout(11 * SECOND, passes.recv()).await.unwrap().unwrap();
+        // The status read goes through the same inbox after both waiters.
+        let mut wait = std::pin::pin!(agent.wait_for("quota"));
+        let mut replay = std::pin::pin!(agent.dispatch_and_wait(request.clone()));
+        tokio::select! {
+            biased;
+            r = &mut wait => panic!("wait_for returned early: {r:?}"),
+            r = &mut replay => panic!("duplicate apply returned early: {r:?}"),
+            r = agent.status("quota") => assert_eq!(r?, last),
+        }
+        finish.send(result).unwrap();
+        last = timeout(SECOND, wait).await.unwrap()?;
+        assert_eq!(timeout(SECOND, replay).await.unwrap()?, last);
+        assert_eq!(last.revision, Some(1));
+        assert_eq!(last.phase, phase);
+        assert_eq!(last.output, output);
+        assert_eq!(last.failure, failure);
+
+        assert_eq!(
+            timeout(SECOND, agent.wait_for("quota")).await.unwrap()?,
+            last
+        );
+        let idle = agent.dispatch_and_wait(request.clone());
+        assert_eq!(timeout(SECOND, idle).await.unwrap()?, last);
+    }
+    agent.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]

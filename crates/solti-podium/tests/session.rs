@@ -9,9 +9,10 @@ use std::sync::{
 use std::time::Duration;
 
 use serde_json::json;
-use solti_agent::{Agent, Capability, Catalog, Request};
+use solti_agent::{Agent, Capability, Catalog, Phase, Request};
 use solti_podium::{
-    Config, ConfigError, Delivery, Readiness, Reply, Report, Session, SessionError, Transport,
+    AgentId, Config, ConfigError, Delivery, Heartbeat, Readiness, Registration, Reply, Report,
+    Session, SessionError, Transport,
 };
 use thiserror::Error;
 use tokio::time::{Instant, sleep};
@@ -28,6 +29,7 @@ enum LinkError {
 struct Fake {
     deliveries: VecDeque<Delivery>,
     attempts: Vec<Report>,
+    heartbeats: Vec<Heartbeat>,
     pulls: usize,
     fail_pulls: usize,
     lose: usize,
@@ -64,6 +66,11 @@ impl Transport for Fake {
         } else {
             Ok(())
         }
+    }
+
+    async fn heartbeat(&mut self, data: &Heartbeat, _: &[Capability]) -> Result<bool, LinkError> {
+        self.heartbeats.push(data.clone());
+        Ok(true)
     }
 
     fn retryable(&self, error: &LinkError) -> bool {
@@ -128,6 +135,53 @@ async fn lost_ack_retries_the_same_report_without_dispatching_again() {
     assert!(fake.attempts[..8].iter().all(|report| report == first));
     assert_eq!(fake.attempts[8].reply, Reply::Rejected("not_found".into()));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn saturated_registered_agent_still_pulls_cancellation() {
+    let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
+    let mut catalog = Catalog::new();
+    catalog
+        .command("echo", 1, move |_, (): ()| {
+            started.send(()).unwrap();
+            pending::<Result<(), ()>>()
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog)
+        .max_concurrent_attempts(1)
+        .grace(Duration::ZERO)
+        .build()
+        .await
+        .unwrap();
+    agent
+        .dispatch(Request::run("job", "echo", 1, ()).unwrap())
+        .await
+        .unwrap();
+    running.recv().await.unwrap();
+    assert!(agent.is_ready() && agent.is_saturated());
+
+    let mut fake = Fake::default();
+    fake.deliveries.push_back(Delivery {
+        delivery_id: "stop".into(),
+        request: Request::cancel("job").unwrap(),
+    });
+    let registration = Registration::new(AgentId::new("worker").unwrap());
+    let mut session = Session::new(agent.clone(), fake).register(registration);
+    let result = session.run_until(sleep(Duration::from_secs(2))).await;
+    assert!(matches!(
+        result,
+        Err(SessionError::Transport(LinkError::Closed))
+    ));
+
+    let fake = session.transport_mut();
+    let first = &fake.heartbeats[0];
+    assert_eq!(first.readiness, Readiness::Ready);
+    assert_eq!(first.active, 1);
+    assert!(first.saturated);
+    assert!(matches!(&fake.attempts[0].reply, Reply::Status(s) if s.phase == Phase::Stopping));
+    assert_eq!(agent.wait_for("job").await.unwrap().phase, Phase::Cancelled);
+    assert!(!agent.is_saturated());
     agent.shutdown().await.unwrap();
 }
 
