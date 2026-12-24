@@ -94,7 +94,9 @@ external process memory and filesystem effects require application limits.
 ## Recovery
 
 The controller serializes [Store](../crates/solti-agent/src/store.rs) calls.
-A slow store delays admission and cancellation. A failed load rejects startup.
+Each load and save has its own [cooperative timeout](../crates/solti-agent/README.md#storage-timeout)
+of 30 seconds by default. The controller waits during each call. A timeout is
+a storage failure and a pending write can still commit. A failed load rejects startup.
 A failed save closes admission and triggers shutdown. An incomplete command
 recovers as `Interrupted`. The application must determine whether an external
 side effect occurred before retrying. The oldest completed command can be

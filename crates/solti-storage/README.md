@@ -10,14 +10,16 @@ use solti_storage::{FileStore, StoreError};
 
 async fn start(catalog: Catalog) -> Result<Agent, StoreError> {
     let state = FileStore::open("/var/lib/solti/worker")?;
-    Ok(Agent::builder(catalog).store(state).build().await?)
+    Ok(Agent::builder(catalog)
+        .store(state)
+        .storage_timeout(std::time::Duration::from_secs(30))
+        .build().await?)
 }
 ```
 
 Enable the optional `sqlite` feature and use `SqliteStore::open(directory)`
 for bundled SQLite. Both open functions are synchronous startup operations.
 Loads and saves serialize filesystem work through Tokio's blocking pool.
-The lock remains held while a cancelled caller's filesystem work finishes.
 
 | Backend | On-disk format | Commit |
 | --- | --- | --- |
@@ -26,8 +28,22 @@ The lock remains held while a cancelled caller's filesystem work finishes.
 
 Both enforce a 128 MiB limit on serialized JSON. Reads check the length before
 decoding. SQLite measures the serialized size before reserving a blob, then
-streams the replacement inside one transaction. Every save copies the agent's
-in-memory checkpoint. Consider a custom backend if snapshot cost is too high.
+streams the replacement inside one transaction. Both backends share an
+immutable snapshot with the agent and serialize the entire checkpoint on
+every save. A custom `Store` also receives the full checkpoint.
+
+## Storage timeouts
+
+The agent waits up to 30 seconds by default for each load or save.
+[Configure the timeout](../solti-agent/README.md#storage-timeout) on the agent.
+It excludes synchronous `open()` and direct calls to the store.
+
+A timed-out write can still reach disk, even after the agent stops. The
+directory stays locked while the blocking task is queued or running. Wait
+for it to finish before reopening the store. A stuck system call can also
+delay Tokio runtime shutdown.
+
+## Directory and recovery
 
 Use a dedicated existing directory owned by the effective user. Keep it and
 its ancestors under trusted control. Group and world writes are refused.

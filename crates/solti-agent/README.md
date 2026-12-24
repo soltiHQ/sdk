@@ -73,12 +73,28 @@ is advertised and compiled once. Validation runs before decoding. External
 schema references cannot be fetched. Ordinary registrations use serde alone.
 Schema defaults and examples can become public through capability discovery.
 
+## Storage timeout
+
+`Agent::builder(catalog).storage_timeout(duration)` limits each `Store::load`
+and `Store::save` separately, including recovery and the final save. The default
+is 30 seconds. The controller handles one call at a time. Slow storage
+delays status queries and cancellation. The limit excludes synchronous
+`open()`, queueing and handler cleanup. Total shutdown time can exceed it.
+
+On timeout the agent reports `AgentError::Storage` with a `TimedOut` cause.
+Startup fails or the running agent stops accepting work and drains without
+retrying the write. The write may still commit. On restart, check the
+recovered state before retrying work.
+
+The timer needs the store future to yield to Tokio. Set I/O deadlines in
+custom stores and keep blocking calls off runtime worker threads. See the
+[local backend limits](../solti-storage/README.md#storage-timeouts).
+
 ## Recovery
 
-State is volatile unless a [Store](src/store.rs) is configured. Saves serialize
-through one controller. Slow storage delays requests and cancellation. A failed
-save closes admission. Protect stored inputs and outputs. The agent records
-intent before running work. After a crash incomplete commands become
+State is volatile unless a [Store](src/store.rs) is configured. Protect stored
+inputs and outputs. The agent records intent before running work. A failed save
+closes admission. After a crash incomplete commands become
 `Interrupted` and may already have affected external state. Supported
 resources resume with the current catalog's timeouts.
 

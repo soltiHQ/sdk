@@ -412,6 +412,90 @@ impl Store for Paused {
     }
 }
 
+fn assert_storage_timeout(error: AgentError) {
+    let AgentError::Storage(cause) = error else {
+        panic!("expected a storage timeout, got {error:?}");
+    };
+    assert_eq!(
+        cause.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_save_stops_admission_and_bounds_the_final_save() {
+    for final_save in [false, true] {
+        let agent = Agent::builder(Catalog::new())
+            .store(Paused(Arc::new(Notify::new()), Arc::new(Notify::new())))
+            .storage_timeout(Duration::from_secs(2))
+            .build()
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        if !final_save {
+            let remove = Request::remove("state", 1).unwrap();
+            assert_storage_timeout(agent.dispatch(remove).await.unwrap_err());
+        }
+        assert_storage_timeout(agent.shutdown().await.unwrap_err());
+        assert!(!agent.is_ready());
+        assert!((2..3).contains(&start.elapsed().as_secs()));
+    }
+}
+
+#[derive(Clone)]
+struct SlowStore {
+    delay: Duration,
+    saved: Arc<Mutex<Option<Checkpoint>>>,
+}
+
+impl Store for SlowStore {
+    async fn load(&self) -> Result<Option<Checkpoint>, StoreError> {
+        tokio::time::sleep(self.delay).await;
+        Ok(self.saved.lock().unwrap().clone())
+    }
+
+    async fn save(&self, state: &Checkpoint) -> Result<(), StoreError> {
+        tokio::time::sleep(self.delay).await;
+        *self.saved.lock().unwrap() = Some(state.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_deadline_applies_to_each_load_and_save() {
+    let store = SlowStore {
+        delay: Duration::from_secs(31),
+        saved: Arc::default(),
+    };
+    let start = tokio::time::Instant::now();
+    let builder = Agent::builder(Catalog::new()).store(store.clone());
+    assert_storage_timeout(builder.build().await.unwrap_err());
+    assert!((30..31).contains(&start.elapsed().as_secs()));
+
+    let agent = Agent::builder(Catalog::new())
+        .storage_timeout(Duration::from_secs(32))
+        .store(store.clone())
+        .build()
+        .await
+        .unwrap();
+    agent
+        .dispatch(Request::remove("state", 1).unwrap())
+        .await
+        .unwrap();
+    let first = store.load().await.unwrap().unwrap();
+    agent
+        .dispatch(Request::remove("state", 2).unwrap())
+        .await
+        .unwrap();
+    agent.shutdown().await.unwrap();
+    // A store may keep a clone across later changes to the same record.
+    let revision = |state: Checkpoint| {
+        serde_json::to_value(state).unwrap()["records"]["state"]["request"]["revision"].clone()
+    };
+    assert_eq!(revision(first), 1);
+    assert_eq!(revision(store.load().await.unwrap().unwrap()), 2);
+}
+
 #[tokio::test]
 async fn full_inbox_rejects_without_waiting_for_storage() {
     let started = Arc::new(Notify::new());

@@ -18,7 +18,7 @@ jsonschema = { version = "0.49", default-features = false, optional = true }
 solti-runtime.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
 

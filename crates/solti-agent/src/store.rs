@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,10 @@ pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
 /// An unwinding panic from a backend operation is reported as a storage failure;
 /// the agent drains execution without flushing unconfirmed mutations.
 /// Slow saves delay receipts, status queries and cancellations.
+///
+/// The agent drops the pending future on [timeout](crate::AgentBuilder::storage_timeout).
+/// Yield to Tokio and set backend I/O deadlines. If work can outlive its future,
+/// keep exclusive ownership until it finishes, including after a timeout.
 ///
 /// Checkpoints can contain arbitrary application inputs and outputs. Protect
 /// access to storage and apply an appropriate size limit before decoding.
@@ -58,9 +63,15 @@ pub(super) struct Record {
 /// Opaque, versioned snapshot for a [Store]. Serialize and restore as a unit.
 /// Contains desired inputs, command receipts, deduplication order and tombstones.
 /// Active execution handles are process-local and excluded.
+/// Clones share the snapshot. Keeping a clone across a later mutation
+/// makes the agent copy the state to preserve the earlier snapshot.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Checkpoint {
+#[serde(transparent)]
+pub struct Checkpoint(pub(super) Arc<State>);
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename = "Checkpoint")]
+pub(super) struct State {
     schema: u32,
     pub(super) records: BTreeMap<String, Record>,
     pub(super) completed: VecDeque<String>,
@@ -69,22 +80,28 @@ pub struct Checkpoint {
 impl fmt::Debug for Checkpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Checkpoint")
-            .field("schema", &self.schema)
-            .field("records", &self.records.len())
-            .field("completed", &self.completed.len())
+            .field("schema", &self.0.schema)
+            .field("records", &self.0.records.len())
+            .field("completed", &self.0.completed.len())
             .finish()
     }
 }
 
 impl Checkpoint {
     pub(super) fn empty() -> Self {
-        Self {
+        Self(Arc::new(State {
             schema: 1,
             records: BTreeMap::new(),
             completed: VecDeque::new(),
-        }
+        }))
     }
 
+    pub(super) fn make_mut(&mut self) -> &mut State {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl State {
     /// Validate all records before running any application code.
     pub(super) fn restore(&mut self, limits: &Limits) -> Result<usize, AgentError> {
         let invalid = AgentError::InvalidCheckpoint;

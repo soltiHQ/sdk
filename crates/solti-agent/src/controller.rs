@@ -26,9 +26,18 @@ use crate::{
 // Treat this like unconfirmed persistence and follow the normal drain path.
 async fn storage_operation<T>(
     operation: &str,
+    limit: std::time::Duration,
     future: impl Future<Output = Result<T, StoreError>>,
 ) -> Result<T, AgentError> {
-    match AssertUnwindSafe(future).catch_unwind().await {
+    let bounded = async {
+        tokio::time::timeout(limit, future).await.map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("store {operation} timed out"),
+            )
+        })?
+    };
+    match AssertUnwindSafe(bounded).catch_unwind().await {
         Ok(result) => result.map_err(|error| AgentError::Storage(error.into())),
         Err(payload) => {
             // A custom panic payload can panic in its destructor as well.
@@ -96,12 +105,13 @@ impl<S: Store> Controller<S> {
         store: S,
         access: Access,
     ) -> Result<Self, AgentError> {
-        let checkpoint = storage_operation("load", async { store.load().await }).await?;
+        let checkpoint =
+            storage_operation("load", limits.storage_timeout, async { store.load().await }).await?;
         let recovering = checkpoint.is_some();
         let mut state = checkpoint.unwrap_or_else(Checkpoint::empty);
-        let commands = state.restore(&limits)?;
+        let commands = state.make_mut().restore(&limits)?;
         let mut resources = BTreeMap::new();
-        for (id, record) in &mut state.records {
+        for (id, record) in &mut state.make_mut().records {
             if let Request::Apply { revision, .. } = &record.request {
                 access.check(&record.request)?;
                 let job = match catalog.prepare(&record.request, limits.payload, &access) {
@@ -134,7 +144,10 @@ impl<S: Store> Controller<S> {
     }
 
     async fn save(&self) -> Exit {
-        storage_operation("save", async { self.store.save(&self.state).await }).await
+        storage_operation("save", self.limits.storage_timeout, async {
+            self.store.save(&self.state).await
+        })
+        .await
     }
 
     pub(super) async fn run(
@@ -162,6 +175,7 @@ impl<S: Store> Controller<S> {
         for id in self.resources.keys() {
             let status = &mut self
                 .state
+                .make_mut()
                 .records
                 .get_mut(id)
                 .ok_or(AgentError::Runtime)?
@@ -268,7 +282,7 @@ impl<S: Store> Controller<S> {
     }
 
     fn status(&self, id: &str) -> Reply {
-        let record = self.state.records.get(id).ok_or(AgentError::NotFound)?;
+        let record = self.state.0.records.get(id).ok_or(AgentError::NotFound)?;
         // A retained Apply without a job was unsupported at startup. Never
         // return an old observation or subscribe a waiter to a missing job.
         if let Request::Apply {
@@ -299,7 +313,7 @@ impl<S: Store> Controller<S> {
         {
             return Err(AgentError::Cleanup);
         }
-        let known = self.state.records.get(&id);
+        let known = self.state.0.records.get(&id);
         if let Some(record) = known
             && record.request == request
         {
@@ -315,7 +329,12 @@ impl<S: Store> Controller<S> {
                 if let Some(control) = self.active.get(&id).and_then(|a| a.control.as_ref())
                     && control.cancel(self.limits.grace) == CancelResult::Accepted
                 {
-                    let record = self.state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
+                    let record = self
+                        .state
+                        .make_mut()
+                        .records
+                        .get_mut(&id)
+                        .ok_or(AgentError::Runtime)?;
                     record.status.phase = Phase::Stopping;
                     record.status.stop_requested = true;
                     self.save().await?;
@@ -337,7 +356,7 @@ impl<S: Store> Controller<S> {
                     if revision == current {
                         return Err(AgentError::Conflict);
                     }
-                } else if self.state.records.len() - self.commands >= self.limits.resources {
+                } else if self.state.0.records.len() - self.commands >= self.limits.resources {
                     return Err(AgentError::Capacity);
                 }
                 self.set_desired(id, request, revision).await
@@ -352,15 +371,16 @@ impl<S: Store> Controller<S> {
         if self.commands >= self.limits.commands {
             let oldest = self
                 .state
+                .make_mut()
                 .completed
                 .pop_front()
                 .ok_or(AgentError::Capacity)?;
-            self.state.records.remove(&oldest);
+            self.state.make_mut().records.remove(&oldest);
         } else {
             self.commands += 1;
         }
         let status = Status::new(id.clone(), None, Phase::Running);
-        self.state.records.insert(
+        self.state.make_mut().records.insert(
             id.clone(),
             Record {
                 request,
@@ -388,7 +408,7 @@ impl<S: Store> Controller<S> {
             }
         };
         let status = Status::new(id.clone(), Some(revision), phase);
-        let previous = self.state.records.insert(
+        let previous = self.state.make_mut().records.insert(
             id.clone(),
             Record {
                 request,
@@ -423,7 +443,12 @@ impl<S: Store> Controller<S> {
             None => self.runtime.submit(id.clone(), job, cleanup),
         }
         .map_err(|_| AgentError::Runtime)?;
-        let record = self.state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
+        let record = self
+            .state
+            .make_mut()
+            .records
+            .get_mut(&id)
+            .ok_or(AgentError::Runtime)?;
         let revision = record.status.revision;
         record.status = Status::new(id.clone(), revision, Phase::Running);
         self.active.insert(
@@ -477,7 +502,8 @@ impl<S: Store> Controller<S> {
             self.active.insert(id, active);
             return Ok(false);
         }
-        let record = self.state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
+        let state = self.state.make_mut();
+        let record = state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
         if active.revision != record.status.revision {
             if let Some(job) = self.resources.get(&id) {
                 if !closing {
@@ -490,7 +516,7 @@ impl<S: Store> Controller<S> {
         }
         let command = active.revision.is_none();
         if command {
-            self.state.completed.push_back(id);
+            state.completed.push_back(id);
         }
         let status = &mut record.status;
         status.stop_requested = done.stop_reason.is_some();

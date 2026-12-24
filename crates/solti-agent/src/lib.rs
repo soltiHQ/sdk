@@ -229,6 +229,8 @@ impl Agent {
     /// Concurrent callers can await the same shutdown. Requests that the
     /// controller already admitted can finish. Queued, unadmitted requests
     /// receive [closed](AgentError::Closed).
+    /// Each save has its own [deadline](AgentBuilder::storage_timeout).
+    /// Waiting for active work and external cleanup can take longer.
     ///
     /// # Errors
     ///
@@ -264,6 +266,7 @@ struct Limits {
     queue: usize,
     payload: usize,
     interval: Duration,
+    storage_timeout: Duration,
     grace: Duration,
 }
 
@@ -276,6 +279,7 @@ impl Default for Limits {
             queue: 64,
             payload: 64 * 1024,
             interval: Duration::from_secs(30),
+            storage_timeout: Duration::from_secs(30),
             grace: Duration::from_secs(5),
         }
     }
@@ -366,6 +370,19 @@ impl<S: Store> AgentBuilder<S> {
         self
     }
 
+    /// Sets a separate deadline for each [`Store::load`] and [`Store::save`],
+    /// including recovery and the final save. The default is 30 seconds.
+    /// [`Self::build`] rejects zero and durations outside the clock's range.
+    ///
+    /// Expiry returns [`AgentError::Storage`] with a [`TimedOut`](std::io::ErrorKind::TimedOut)
+    /// cause. A pending write may still commit. The store must yield to
+    /// Tokio for the timeout to take effect. The limit excludes synchronous
+    /// setup and handler execution. [`Agent::shutdown`] can take longer.
+    pub fn storage_timeout(mut self, timeout: Duration) -> Self {
+        self.limits.storage_timeout = timeout;
+        self
+    }
+
     /// Cooperative stop budget for cancel, replacement and shutdown (default 5 seconds).
     /// Registered external owners can take longer to finish cleanup.
     pub fn grace(mut self, grace: Duration) -> Self {
@@ -390,6 +407,10 @@ impl<S: Store> AgentBuilder<S> {
             .ok_or(AgentError::InvalidConfig)?;
         if limits.payload == 0
             || limits.interval.is_zero()
+            || limits.storage_timeout.is_zero()
+            || tokio::time::Instant::now()
+                .checked_add(limits.storage_timeout)
+                .is_none()
             || limits.queue == 0
             || limits.queue > Semaphore::MAX_PERMITS
             || tokio::time::Instant::now()
