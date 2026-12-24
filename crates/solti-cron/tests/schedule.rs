@@ -15,7 +15,7 @@ fn leap_day_strictly_after_and_invalid_pattern() {
 
 #[tokio::test(start_paused = true)]
 async fn waiting_is_cancellable() {
-    let schedule: Cron = "0 0 1 1 *".parse().unwrap();
+    let mut schedule: Cron = "0 0 1 1 *".parse().unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(1), schedule.tick())
             .await
@@ -25,7 +25,7 @@ async fn waiting_is_cancellable() {
 
 #[tokio::test]
 async fn tick_returns_the_planned_utc_second() {
-    let schedule: Cron = "* * * * * *".parse().unwrap();
+    let mut schedule: Cron = "* * * * * *".parse().unwrap();
     let before = Timestamp::now();
     let tick = schedule.tick().await.unwrap();
     assert!(before < tick && tick <= Timestamp::now());

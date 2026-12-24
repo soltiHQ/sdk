@@ -23,7 +23,7 @@ async fn verify(_: Context, bytes: Vec<u8>) -> std::io::Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let schedule: Cron = "* * * * * *".parse()?;
+    let mut schedule: Cron = "* * * * * *".parse()?;
     let runner = Runner::new(then(probe, verify), Config::default())?;
     let at = schedule.tick().await?;
     let job = runner.submit("device", "probe", (), Admission::Reject)?;

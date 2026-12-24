@@ -1,61 +1,11 @@
-//! Host-side CLI contract, with a disposable fake executable and no daemon.
+//! Host-side CLI contract, with a shared test executable and no daemon.
 
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 
 use solti_container::{Engine, Error, Limits, Template};
 use tokio::time::{sleep, timeout};
 
-const CLI: &str = r#"#!/bin/sh
-set -eu
-cd "$TEST_DIR"
-printf '%s\n' "$*" >>calls
-[ "$1" = container ] || exit 91
-id=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-case "$2" in
-    create)
-        [ "$3" = --name ] || exit 92
-        if [ ! -f attempted-create ]; then
-            : >attempted-create
-            if [ "$TEST_MODE" = invalid ]; then echo '--bad-id'; exit 0; fi
-            if [ "$TEST_MODE" = refused ]; then exit 1; fi
-        fi
-        if [ "$TEST_MODE" = slow-create ]; then
-            echo ready >ready
-            /bin/sleep 0.3
-        fi
-        echo "$id" ;;
-    start)
-        [ "$3" = --attach ] && [ "$4" = "$id" ] || exit 93
-        if [ "$TEST_MODE" = block ]; then
-            trap 'echo caught >caught; exit 0' TERM
-            /bin/sleep 20 &
-            echo ready >ready
-            wait
-        fi
-        echo normal
-        echo "hide credential" >&2
-        if [ "$TEST_MODE" = bad-status ]; then exit 45; fi
-        ;;
-    inspect)
-        [ "$5" = "$id" ] || exit 94
-        if [ "$TEST_MODE" = nonzero ]; then echo exited:24
-        elif [ "$TEST_MODE" = bad-status ]; then echo running:0
-        else echo exited:0; fi ;;
-    stop)
-        [ "$4" = "$id" ] || exit 95
-        if [ "$TEST_MODE" = bad-status ]; then exit 1; fi
-        ;;
-    rm)
-        [ "$3" = --force ] && [ "$4" = --volumes ] && [ "$5" = "$id" ] || exit 96
-        if [ "$TEST_MODE" = leak ]; then exit 99; fi
-        if [ "$TEST_MODE" = retry ] && [ ! -f attempted ]; then
-            : >attempted
-            exit 99
-        fi
-        echo yes >removed ;;
-    *) exit 97 ;;
-esac
-"#;
+const CLI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/docker.sh");
 
 fn template() -> Template {
     Template::new(format!("local/tool@sha256:{}", "a".repeat(64)))
@@ -65,10 +15,7 @@ fn template() -> Template {
 
 fn setup(mode: &str, limits: Limits) -> (tempfile::TempDir, Engine) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mock-cli");
-    fs::write(&path, CLI).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut engine = Engine::new(path, 1)
+    let mut engine = Engine::new(CLI, 1)
         .unwrap()
         .env("TEST_DIR", dir.path())
         .env("TEST_MODE", mode);

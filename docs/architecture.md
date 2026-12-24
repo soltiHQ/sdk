@@ -41,10 +41,15 @@ Waiting jobs hold no attempt permit. Capacities include active jobs.
 `Running` means the head of a key, which may still await a Tenure permit.
 
 The application can feed jobs directly from a channel, CLI, message broker
-or `Cron::tick`. It owns acknowledgement and missed-run policy. A cron tick
-is in UTC and schedules the next future occurrence. `workflow::then` shares
-the context and stops between steps on cancellation. A retry reruns the
-whole composition. Cleanup and compensation remain application decisions.
+or `Cron::tick`. It owns acknowledgement and missed-run policy. Each call to
+[`tick()`](../crates/solti-cron/README.md) selects the first UTC occurrence
+strictly after both the current time and the last tick returned by that
+schedule. It skips missed occurrences and waits longer if the clock moves
+back.
+
+`workflow::then` shares the context and stops between steps on cancellation.
+A retry reruns the whole composition. Cleanup and compensation remain
+application decisions.
 
 ## Dispatch and replacement
 

@@ -6,24 +6,10 @@ use solti::{
     agent::{AgentError, Phase, Request},
     container::{self, Engine, Template},
 };
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 use tokio::time::{self, sleep, timeout};
 
-const CLI: &str = r#"#!/bin/sh
-set -eu
-cd "$TEST_DIR"
-case "$2" in
-    create) echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ;;
-    start) ;;
-    inspect) echo exited:0 ;;
-    rm)
-        : > removing
-        while [ ! -f release ]; do /bin/sleep 0.01; done
-        [ ! -f fail ] || exit 1
-        : > removed ;;
-    *) exit 2 ;;
-esac
-"#;
+const CLI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/docker.sh");
 
 enum Case {
     Replacement,
@@ -33,10 +19,7 @@ enum Case {
 
 async fn check(case: Case) {
     let dir = tempfile::tempdir().unwrap();
-    let cli = dir.path().join("cli");
-    fs::write(&cli, CLI).unwrap();
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut engine = Engine::new(cli, 2).unwrap().env("TEST_DIR", dir.path());
+    let mut engine = Engine::new(CLI, 2).unwrap().env("TEST_DIR", dir.path());
     let image = format!("local/test@sha256:{}", "a".repeat(64));
     engine.allow("probe", Template::new(image)).unwrap();
     let engine = Arc::new(engine);
