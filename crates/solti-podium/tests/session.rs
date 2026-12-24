@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::json;
 use solti_agent::{Agent, Capability, Catalog, Request};
 use solti_podium::{
-    Config, ConfigError, Delivery, Reply, Report, Session, SessionError, Transport,
+    Config, ConfigError, Delivery, Readiness, Reply, Report, Session, SessionError, Transport,
 };
 use thiserror::Error;
 use tokio::time::{Instant, sleep};
@@ -29,6 +29,7 @@ struct Fake {
     deliveries: VecDeque<Delivery>,
     attempts: Vec<Report>,
     pulls: usize,
+    fail_pulls: usize,
     lose: usize,
     hang: bool,
     idle: bool,
@@ -41,6 +42,9 @@ impl Transport for Fake {
         assert_eq!(capabilities.len(), 1);
         assert_eq!(capabilities[0].operation, "echo");
         self.pulls += 1;
+        if self.pulls <= self.fail_pulls {
+            return Err(LinkError::Transient);
+        }
         if self.idle {
             return Ok(None);
         }
@@ -103,7 +107,7 @@ async fn setup() -> (Agent, Arc<AtomicU32>) {
 async fn lost_ack_retries_the_same_report_without_dispatching_again() {
     let (agent, calls) = setup().await;
     let mut fake = Fake::one();
-    fake.lose = 2;
+    fake.lose = 7;
     fake.deliveries.push_back(Delivery {
         delivery_id: "lease-02".into(),
         request: Request::Status {
@@ -114,43 +118,66 @@ async fn lost_ack_retries_the_same_report_without_dispatching_again() {
     let start = Instant::now();
     let error = session.run_until(pending()).await.unwrap_err();
     assert!(matches!(error, SessionError::Transport(LinkError::Closed)));
-    assert!(start.elapsed() >= Duration::from_millis(375));
+    assert!(start.elapsed() >= Duration::from_secs(15));
     assert!(session.pending().is_none());
     let fake = session.transport_mut();
     assert_eq!(fake.pulls, 3);
-    assert_eq!(fake.attempts.len(), 4);
+    assert_eq!(fake.attempts.len(), 9);
     let first = &fake.attempts[0];
     assert!(matches!(first.reply, Reply::Status(_)));
-    assert_eq!(&fake.attempts[1], first);
-    assert_eq!(&fake.attempts[2], first);
-    assert_eq!(fake.attempts[3].reply, Reply::Rejected("not_found".into()));
+    assert!(fake.attempts[..8].iter().all(|report| report == first));
+    assert_eq!(fake.attempts[8].reply, Reply::Rejected("not_found".into()));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     agent.shutdown().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
+async fn standalone_agent_survives_a_long_outage_until_stopped() {
+    let (agent, _) = setup().await;
+    let fake = Fake {
+        fail_pulls: 8,
+        idle: true,
+        ..Fake::default()
+    };
+    let session = Session::new(agent.clone(), fake);
+    let mut state = session.readiness();
+    let stop = async {
+        state.wait_for(|s| *s == Readiness::Ready).await.unwrap();
+        assert!(agent.is_ready());
+    };
+    tokio::time::timeout(Duration::from_secs(90), session.serve_until(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(agent.snapshot().closed);
+}
+
+#[tokio::test(start_paused = true)]
 async fn exhaustion_preserves_slot_for_reconnect() {
     let (agent, _) = setup().await;
-    let mut fake = Fake::one();
-    fake.lose = 3;
-    let config = Config {
-        max_retries: 2,
-        ..Config::default()
-    };
-    let mut session = Session::with_config(agent.clone(), fake, config).unwrap();
-    assert!(matches!(
-        session.run_until(pending()).await,
-        Err(SessionError::Transport(LinkError::Transient))
-    ));
-    let pending_report = session.pending().unwrap().clone();
-    assert_eq!(session.transport_mut().pulls, 1);
-    assert_eq!(session.transport_mut().attempts.len(), 3);
-    assert!(matches!(
-        session.run_until(pending()).await,
-        Err(SessionError::Transport(LinkError::Closed))
-    ));
-    assert_eq!(session.transport_mut().attempts[3], pending_report);
-    assert!(session.pending().is_none());
+    for limit in [0, 2] {
+        let mut fake = Fake::one();
+        fake.fail_pulls = limit;
+        fake.lose = limit + 1;
+        let config = Config {
+            max_retries: Some(limit as u32),
+            ..Config::default()
+        };
+        let mut session = Session::with_config(agent.clone(), fake, config).unwrap();
+        assert!(matches!(
+            session.run_until(pending()).await,
+            Err(SessionError::Transport(LinkError::Transient))
+        ));
+        let pending_report = session.pending().unwrap().clone();
+        assert_eq!(session.transport_mut().pulls, limit + 1);
+        assert_eq!(session.transport_mut().attempts.len(), limit + 1);
+        assert!(matches!(
+            session.run_until(pending()).await,
+            Err(SessionError::Transport(LinkError::Closed))
+        ));
+        assert_eq!(session.transport_mut().attempts[limit + 1], pending_report);
+        assert!(session.pending().is_none());
+    }
     agent.shutdown().await.unwrap();
 }
 

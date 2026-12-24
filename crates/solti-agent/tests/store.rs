@@ -165,6 +165,39 @@ async fn durable_intent_precedes_execution_and_only_desired_state_is_replayed() 
     clean.shutdown().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn restored_resource_uses_the_current_catalog_timeout() -> Result<(), AgentError> {
+    async fn ensure(ctx: Context, _: u32) -> Result<(), ()> {
+        assert_eq!(ctx.revision(), Some(8));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(())
+    }
+    let db = Backend::default();
+    let mut catalog = Catalog::new();
+    catalog.resource("ensure", 1, ensure)?;
+    let agent = Agent::builder(catalog).store(db.clone()).build().await?;
+    assert_eq!(
+        agent.dispatch_and_wait(resource()).await?.phase,
+        Phase::Ready
+    );
+    agent.shutdown().await?;
+
+    let mut catalog = Catalog::new();
+    catalog
+        .resource("ensure", 1, ensure)?
+        .attempt_timeout(Duration::from_secs(1))?;
+    let restored = Agent::builder(catalog)
+        .store(db)
+        .authorize(|_: &Request| true)
+        .build()
+        .await?;
+    assert_eq!(
+        restored.wait_for("state").await?.failure,
+        Some(Failure::Timeout)
+    );
+    restored.shutdown().await
+}
+
 #[tokio::test]
 async fn refuse_incompatible_checkpoint_before_executing_any_handlers() {
     let db = Backend::default();

@@ -94,11 +94,15 @@ A logical command ID or resource revision must stay bound to one payload.
   request may return a newer snapshot. Command deduplication lasts only while
   the agent retains the record. For irreversible effects, implement durable
   application-level idempotency and resolve interrupted commands explicitly.
-- The default policy gives each exchange 30 seconds and five retries with
-  exponential backoff and jitter. HTTPS connection failures and HTTP 408,
-  429 and 5xx are retryable. Invalid protocol input, exhausted retries, agent
-  exit, storage failure or runtime failure stop the session. Idle polls wait
-  one second. Configure these session settings via `Session::with_config`.
+- By default, each network attempt has a 30-second deadline. The session
+  retries timeouts and transient errors indefinitely with exponential backoff
+  and jitter. The delay is capped at 30 seconds. HTTPS connection failures
+  and HTTP 408, 429 and 5xx are retryable. Idle polls wait one second.
+- Set `Config::max_retries` via `Session::with_config` to limit retries per
+  exchange. `None` is unlimited, `Some(5)` allows five retries after the first
+  attempt and `Some(0)` disables retries. A successful exchange resets the
+  budget. Exhaustion, permanent errors, invalid protocol input, agent exit,
+  storage failure or runtime failure stop the session.
 - Signal shutdown through `run_until`. This interrupts network waits and
   backoff. It lets an in-progress local dispatch finish, so storage backends
   need their own operation deadlines. `flush` makes one final bounded attempt.

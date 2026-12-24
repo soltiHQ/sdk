@@ -344,11 +344,11 @@ impl<S: Store> Controller<S> {
     }
 
     fn launch(&mut self, id: String, job: Job) -> Exit {
-        let mut task = self.runtime.task(job, ());
-        if let Some(limit) = self.limits.timeout {
-            task = task.timeout(limit);
+        let handle = match job.timeout {
+            Some(limit) => self.runtime.submit_with_timeout(id.clone(), job, (), limit),
+            None => self.runtime.submit(id.clone(), job, ()),
         }
-        let handle = task.submit(id.clone()).map_err(|_| AgentError::Runtime)?;
+        .map_err(|_| AgentError::Runtime)?;
         let record = self.state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
         let revision = record.status.revision;
         record.status = Status::new(id.clone(), revision, Phase::Running);

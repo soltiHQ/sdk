@@ -15,12 +15,13 @@ use crate::{Delivery, Readiness, Registration, Reply, Report, Transport};
 /// and the initial backoff must fit within the maximum.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// Deadline for one pull or report attempt. Default 30 seconds.
+    /// Deadline for one pull, report or heartbeat attempt. Default 30 seconds.
     pub timeout: Duration,
     /// Delay after an empty pull. Default one second.
     pub idle_delay: Duration,
-    /// Retries per failed exchange, excluding the first attempt. Default five.
-    pub max_retries: u32,
+    /// Retries per failed exchange, excluding the first attempt.
+    /// Defaults to unlimited (`None`). Use `Some(0)` to disable retries.
+    pub max_retries: Option<u32>,
     /// First retry delay before jitter. Default 250 milliseconds.
     pub initial_backoff: Duration,
     /// Upper bound on exponential backoff. Default 30 seconds.
@@ -32,7 +33,7 @@ impl Default for Config {
         Self {
             timeout: Duration::from_secs(30),
             idle_delay: Duration::from_secs(1),
-            max_retries: 5,
+            max_retries: None,
             initial_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(30),
         }
@@ -232,7 +233,9 @@ impl<T: Transport> Session<T> {
     }
 
     /// Serves until `stop` resolves. Retries transient failures and timeouts
-    /// with exponential backoff and jitter between half and full delay.
+    /// indefinitely by default, with exponential backoff and jitter between
+    /// half and full delay. A successful exchange resets the backoff and
+    /// any configured [retry limit](Config::max_retries).
     ///
     /// Shutdown interrupts network waits and delays. Once a delivery is
     /// accepted, local dispatch runs to completion before checking `stop`
@@ -262,7 +265,7 @@ impl<T: Transport> Session<T> {
             }
         };
         tokio::pin!(shutdown);
-        let mut retries = 0;
+        let mut retries_left = self.config.max_retries;
         let mut backoff = self.config.initial_backoff;
         loop {
             let exchange = tokio::select! {
@@ -273,7 +276,7 @@ impl<T: Transport> Session<T> {
 
             let delay = match exchange {
                 Ok(progress) => {
-                    retries = 0;
+                    retries_left = self.config.max_retries;
                     backoff = self.config.initial_backoff;
                     self.transition(if self.agent.is_ready() {
                         Readiness::Ready
@@ -301,11 +304,11 @@ impl<T: Transport> Session<T> {
                         | SessionError::Agent(_)
                         | SessionError::RegistrationUnsupported => false,
                     };
-                    if !retryable || retries >= self.config.max_retries {
+                    if !retryable || retries_left == Some(0) {
                         return Err(error);
                     }
                     self.transition(Readiness::Backoff);
-                    retries += 1;
+                    retries_left = retries_left.map(|n| n - 1);
                     let jitter = backoff / 2000 * fastrand::u32(0..=1000);
                     let delay = backoff - jitter;
                     backoff = backoff.saturating_mul(2).min(self.config.max_backoff);

@@ -6,11 +6,12 @@ The agent reexports the wire contracts from [solti-model](../solti-model).
 ```rust
 use solti_agent::{Agent, Catalog, Request};
 use solti_runtime::Context;
+use std::time::Duration;
 
 let mut catalog = Catalog::new();
 catalog.command("count", 1, |_: Context, xs: Vec<u32>| async move {
     Ok::<_, ()>(xs.len())
-})?;
+})?.attempt_timeout(Duration::from_secs(2))?;
 let agent = Agent::builder(catalog)
     .max_concurrent_attempts(8)
     .authorize(|req: &Request| req.id().starts_with("team-"))
@@ -29,6 +30,11 @@ agent.shutdown().await?;
   Dropping the future detaches the observer. Cancel or remove explicitly.
 - Commands run once per retained ID. At the limit an incoming command can
   evict the oldest completed command. Active commands retain their slots.
+- Set `attempt_timeout` on a command or resource registration to limit each
+  attempt of that version. Waiting for a permit takes no time from the limit.
+  Without a limit, attempts can run indefinitely. A zero duration rejects
+  the registration. Expiry drops the future and reports `Failure::Timeout`.
+  Give external processes a shorter deadline to allow time for cleanup.
 - Resource handlers compare and apply the desired state on each pass.
   Revisions replace older targets after cleanup. An identical revision is
   idempotent. `Remove` stops management and retains a revision watermark in
@@ -64,4 +70,5 @@ through one controller. Slow storage delays requests and cancellation. A failed
 save closes admission. Protect stored inputs and outputs. The agent records
 intent before running work. After a crash incomplete commands become
 `Interrupted` and may already have affected external state. Restored desired
-resources converge again. See the [working example](../solti/examples/agent.rs).
+resources converge again using the current catalog's timeouts. See the
+[working example](../solti/examples/agent.rs).

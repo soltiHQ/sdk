@@ -16,7 +16,7 @@
 //! let mut catalog = Catalog::new();
 //! catalog.command("square", 1, |_ctx: Context, n: u32| async move {
 //!     Ok::<_, ()>(u64::from(n).pow(2))
-//! })?;
+//! })?.attempt_timeout(std::time::Duration::from_secs(2))?;
 //! let agent = Agent::builder(catalog).build().await?;
 //! let done = agent.dispatch_and_wait(Request::run("job-9", "square", 1, 12)?).await?;
 //! assert_eq!(done.phase, Phase::Succeeded);
@@ -59,7 +59,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use access::Access;
 pub use access::Authorizer;
-pub use catalog::Catalog;
+pub use catalog::{Catalog, RegisteredOperation};
 pub use error::AgentError;
 pub use solti_model::{
     AgentId, Capability, CommandId, Failure, Kind, ModelError, Operation, Phase, Request,
@@ -256,7 +256,6 @@ struct Limits {
     payload: usize,
     interval: Duration,
     grace: Duration,
-    timeout: Option<Duration>,
 }
 
 impl Default for Limits {
@@ -269,7 +268,6 @@ impl Default for Limits {
             payload: 64 * 1024,
             interval: Duration::from_secs(30),
             grace: Duration::from_secs(5),
-            timeout: None,
         }
     }
 }
@@ -365,13 +363,6 @@ impl<S: Store> AgentBuilder<S> {
         self
     }
 
-    /// Hard limit for one attempt after admission (default unlimited).
-    /// Expiration drops the future. Give external processes their own shorter deadline.
-    pub fn attempt_timeout(mut self, duration: Duration) -> Self {
-        self.limits.timeout = Some(duration);
-        self
-    }
-
     /// Validates limits, restores any saved state and starts the controller.
     /// Requires an entered Tokio runtime with the time driver enabled.
     ///
@@ -389,7 +380,6 @@ impl<S: Store> AgentBuilder<S> {
             || limits.interval.is_zero()
             || limits.queue == 0
             || limits.queue > Semaphore::MAX_PERMITS
-            || limits.timeout == Some(Duration::ZERO)
             || tokio::time::Instant::now()
                 .checked_add(limits.interval)
                 .is_none()

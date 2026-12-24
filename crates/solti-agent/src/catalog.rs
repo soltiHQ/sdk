@@ -1,8 +1,12 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{
+    BTreeMap,
+    btree_map::{Entry, OccupiedEntry},
+};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -15,43 +19,59 @@ use crate::{AgentError, Capability, Failure, Kind, Request};
 
 type ResultFuture = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send>>;
 type Launch = dyn Fn(Context) -> ResultFuture + Send + Sync;
-type Prepare = dyn Fn(&Value, usize) -> Result<Job, AgentError> + Send + Sync;
+type Prepare = dyn Fn(&Value, usize) -> Result<Arc<Launch>, AgentError> + Send + Sync;
 
 /// The only erased boundary. Decode before admission, retain typed inputs
 /// across convergence passes and construct a fresh future on each attempt.
 #[derive(Clone)]
-pub(super) struct Job(Arc<Launch>);
-
-impl Job {
-    fn authorized(self, access: &Access, request: &Request) -> Self {
-        if access.0.is_none() {
-            return self;
-        }
-        let policy = access.clone();
-        let request = request.clone();
-        Self(Arc::new(move |ctx| {
-            if policy.check(&request).is_err() {
-                Box::pin(std::future::ready(Err(Failure::Unauthorized)))
-            } else {
-                (self.0)(ctx)
-            }
-        }))
-    }
+pub(super) struct Job {
+    launch: Arc<Launch>,
+    pub(super) timeout: Option<Duration>,
 }
 
 impl Workload<()> for Job {
     type Output = Value;
     type Error = Failure;
     fn run(&self, ctx: Context, (): ()) -> impl Future<Output = Result<Value, Failure>> + Send {
-        (self.0)(ctx)
+        (self.launch)(ctx)
     }
 }
 
 struct Handler {
     kind: Kind,
     prepare: Box<Prepare>,
+    timeout: Option<Duration>,
     #[cfg(feature = "schema")]
     schema: Option<Schema>,
+}
+
+/// A newly registered operation. Dropping the handle keeps the operation
+/// in the [catalog](Catalog) without an attempt timeout.
+pub struct RegisteredOperation<'a>(OccupiedEntry<'a, (String, u32), Handler>);
+
+impl fmt::Debug for RegisteredOperation<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RegisteredOperation")
+            .field(self.0.key())
+            .finish()
+    }
+}
+
+impl RegisteredOperation<'_> {
+    /// Limit each attempt of this operation and version, excluding queue time.
+    /// Expiration drops the future. Give external processes a shorter deadline.
+    ///
+    /// # Errors
+    ///
+    /// A zero duration removes this registration and returns [`AgentError::InvalidConfig`].
+    pub fn attempt_timeout(mut self, duration: Duration) -> Result<(), AgentError> {
+        if duration.is_zero() {
+            self.0.remove();
+            return Err(AgentError::InvalidConfig);
+        }
+        self.0.get_mut().timeout = Some(duration);
+        Ok(())
+    }
 }
 
 /// Explicit host-owned registry of versioned workloads.
@@ -86,7 +106,7 @@ impl Catalog {
         operation: impl TryInto<Operation>,
         version: impl TryInto<Version>,
         handler: W,
-    ) -> Result<(), AgentError>
+    ) -> Result<RegisteredOperation<'_>, AgentError>
     where
         I: DeserializeOwned + Clone + Send + Sync + 'static,
         W: Workload<I>,
@@ -113,7 +133,7 @@ impl Catalog {
         operation: impl TryInto<Operation>,
         version: impl TryInto<Version>,
         handler: W,
-    ) -> Result<(), AgentError>
+    ) -> Result<RegisteredOperation<'_>, AgentError>
     where
         I: DeserializeOwned + Clone + Send + Sync + 'static,
         W: Workload<I>,
@@ -140,7 +160,7 @@ impl Catalog {
         operation: impl TryInto<Operation>,
         version: impl TryInto<Version>,
         handler: W,
-    ) -> Result<(), AgentError>
+    ) -> Result<RegisteredOperation<'_>, AgentError>
     where
         I: DeserializeOwned + Clone + Send + Sync + schemars::JsonSchema + 'static,
         W: Workload<I>,
@@ -166,7 +186,7 @@ impl Catalog {
         operation: impl TryInto<Operation>,
         version: impl TryInto<Version>,
         handler: W,
-    ) -> Result<(), AgentError>
+    ) -> Result<RegisteredOperation<'_>, AgentError>
     where
         I: DeserializeOwned + Clone + Send + Sync + schemars::JsonSchema + 'static,
         W: Workload<I>,
@@ -207,7 +227,7 @@ impl Catalog {
         kind: Kind,
         handler: W,
         #[cfg(feature = "schema")] schema: Option<Schema>,
-    ) -> Result<(), AgentError>
+    ) -> Result<RegisteredOperation<'_>, AgentError>
     where
         I: DeserializeOwned + Clone + Send + Sync + 'static,
         W: Workload<I>,
@@ -225,10 +245,10 @@ impl Catalog {
             return Err(AgentError::Duplicate);
         };
         let handler = Arc::new(handler);
-        let prepare = move |raw: &Value, limit| {
+        let prepare = move |raw: &Value, limit| -> Result<Arc<Launch>, AgentError> {
             let input: I = I::deserialize(raw).map_err(|_| AgentError::InvalidInput)?;
             let handler = handler.clone();
-            Ok(Job(Arc::new(move |ctx| {
+            Ok(Arc::new(move |ctx| {
                 let handler = handler.clone();
                 let input = input.clone();
                 Box::pin(async move {
@@ -238,15 +258,15 @@ impl Catalog {
                         .map_err(|_| Failure::Application)?;
                     crate::payload::encode(output, limit)
                 })
-            })))
+            }))
         };
-        entry.insert(Handler {
+        Ok(RegisteredOperation(entry.insert_entry(Handler {
             kind,
             prepare: Box::new(prepare),
+            timeout: None,
             #[cfg(feature = "schema")]
             schema,
-        });
-        Ok(())
+        })))
     }
 
     pub(super) fn prepare(
@@ -286,12 +306,25 @@ impl Catalog {
         }
         // Deserialize can call user code. Contain an unwinding decoder like
         // an invalid payload, before touching the previous desired state.
-        let job = catch_unwind(AssertUnwindSafe(|| (handler.prepare)(input, limit)))
+        let mut launch = catch_unwind(AssertUnwindSafe(|| (handler.prepare)(input, limit)))
             .map_err(|_| AgentError::InvalidInput)??;
-        let job = job.authorized(access, request);
-        Ok(match revision {
-            Some(rev) => Job(Arc::new(move |ctx| (job.0)(ctx.with_revision(rev)))),
-            None => job,
+        if access.0.is_some() {
+            let policy = access.clone();
+            let request = request.clone();
+            launch = Arc::new(move |ctx| {
+                if policy.check(&request).is_err() {
+                    Box::pin(std::future::ready(Err(Failure::Unauthorized)))
+                } else {
+                    launch(ctx)
+                }
+            });
+        }
+        if let Some(rev) = revision {
+            launch = Arc::new(move |ctx| launch(ctx.with_revision(rev)));
+        }
+        Ok(Job {
+            launch,
+            timeout: handler.timeout,
         })
     }
 }

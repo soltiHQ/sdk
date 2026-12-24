@@ -353,6 +353,36 @@ async fn updates_coalesce_while_previous_revision_cleans_up() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn attempt_timeout_is_local_to_one_operation_version() -> Result<(), AgentError> {
+    async fn work(_: Context, (): ()) -> Result<(), ()> {
+        tokio::time::sleep(2 * SECOND).await;
+        Ok(())
+    }
+    let mut catalog = Catalog::new();
+    assert!(matches!(
+        catalog
+            .command("work", 1, work)?
+            .attempt_timeout(Duration::ZERO),
+        Err(AgentError::InvalidConfig)
+    ));
+    catalog.command("work", 1, work)?.attempt_timeout(SECOND)?;
+    catalog
+        .command("work", 2, work)?
+        .attempt_timeout(3 * SECOND)?;
+    catalog.command("work", 3, work)?;
+    let agent = Agent::builder(catalog).build().await?;
+    for (version, phase) in [
+        (1, Phase::Failed),
+        (2, Phase::Succeeded),
+        (3, Phase::Succeeded),
+    ] {
+        let request = Request::run(version.to_string(), "work", version, ()).unwrap();
+        assert_eq!(agent.dispatch_and_wait(request).await?.phase, phase);
+    }
+    agent.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
 async fn classified_failures_keep_secrets_out_of_responses() {
     let mut catalog = Catalog::new();
     catalog
@@ -363,10 +393,11 @@ async fn classified_failures_keep_secrets_out_of_responses() {
                 _ => pending().await,
             }
         })
+        .unwrap()
+        .attempt_timeout(SECOND)
         .unwrap();
     let agent = Agent::builder(catalog)
         .payload_limit(4)
-        .attempt_timeout(SECOND)
         .build()
         .await
         .unwrap();
@@ -376,12 +407,11 @@ async fn classified_failures_keep_secrets_out_of_responses() {
         (3, Failure::Timeout),
     ] {
         let id = n.to_string();
-        agent.dispatch(run(&id, json!(n))).await.unwrap();
-        if n == 3 {
-            tokio::task::yield_now().await;
-            advance(2 * SECOND).await;
-        }
-        let failed = until(&agent, &id, Phase::Failed).await;
+        let failed = timeout(2 * SECOND, agent.dispatch_and_wait(run(&id, json!(n))))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.phase, Phase::Failed);
         assert_eq!(failed.failure, Some(failure));
         assert!(!serde_json::to_string(&failed).unwrap().contains("private"));
     }
