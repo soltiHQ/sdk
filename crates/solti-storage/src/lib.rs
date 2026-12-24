@@ -21,12 +21,12 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tempfile::NamedTempFile;
 use tokio::sync::Mutex;
 
 pub use solti_agent::{Checkpoint, Memory, Store, StoreError};
 
 const CHECKPOINT: &str = "state.json";
+const STAGING: &str = ".solti-state.json.tmp";
 const DATABASE: &str = "state.sqlite3";
 const LIMIT: u64 = 128 * 1024 * 1024;
 
@@ -64,12 +64,23 @@ fn private_file(path: &Path, flags: OFlags) -> io::Result<File> {
 impl FileStore {
     /// Locks a directory owned by the effective user at startup. Keep the directory
     /// and its ancestors under trusted control. Checkpoints are capped at 128 MiB.
+    /// Reserves `.solti-state.json.tmp` and discards an interrupted write at
+    /// that path after acquiring the lock. Older random temporary names remain.
     ///
     /// # Errors
     /// Refuses writable-by-group or world-writable directories, another writer,
-    /// unsafe lock files, existing SQLite state, and other filesystem errors.
+    /// unsafe lock or staging files, existing SQLite state, and other filesystem errors.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let directory = Directory::lock(path.as_ref(), DATABASE)?;
+        let staging = directory.path.join(STAGING);
+        match private_file(&staging, OFlags::RDONLY) {
+            Ok(_file) => {
+                fs::remove_file(staging)?;
+                File::open(&directory.path)?.sync_all()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
         Ok(Self(Arc::new(Mutex::new(directory))))
     }
 }
@@ -114,7 +125,10 @@ impl Directory {
     }
 
     fn save(&self, state: &Checkpoint) -> Result<(), StoreError> {
-        let mut temp = NamedTempFile::new_in(&self.path)?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(STAGING)
+            .rand_bytes(0)
+            .tempfile_in(&self.path)?;
         encode(temp.as_file_mut(), state)?;
         temp.as_file().sync_all()?;
         temp.persist(self.path.join(CHECKPOINT))

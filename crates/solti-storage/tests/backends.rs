@@ -16,6 +16,8 @@ use solti_storage::SqliteStore;
 use solti_storage::{FileStore, Store};
 use tempfile::tempdir;
 
+const STAGING: &str = ".solti-state.json.tmp";
+
 fn request() -> Request {
     Request::Run {
         id: "task".into(),
@@ -76,18 +78,52 @@ async fn private_sqlite_survives_restart() {
 }
 
 #[test]
-fn lock_cannot_be_a_symlink_or_a_hardlink() {
-    for hard in [true, false] {
-        let dir = tempdir().unwrap();
-        let original = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-        let lock = dir.path().join("state.lock");
-        if hard {
-            fs::hard_link(original.path(), lock).unwrap();
-        } else {
-            symlink(original.path(), lock).unwrap();
+fn lock_and_staging_paths_refuse_links_and_directories() {
+    for name in ["state.lock", STAGING] {
+        for kind in ["hardlink", "symlink", "directory"] {
+            let dir = tempdir().unwrap();
+            let original = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            let path = dir.path().join(name);
+            match kind {
+                "hardlink" => fs::hard_link(original.path(), &path).unwrap(),
+                "symlink" => symlink(original.path(), &path).unwrap(),
+                _ => fs::create_dir(&path).unwrap(),
+            }
+            assert!(FileStore::open(dir.path()).is_err());
+            assert!(path.exists());
         }
-        assert!(FileStore::open(dir.path()).is_err());
     }
+}
+
+#[tokio::test]
+async fn json_recovery_removes_only_the_reserved_file_after_locking() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let agent = Agent::builder(Catalog::new())
+        .store(FileStore::open(path).unwrap())
+        .build()
+        .await
+        .unwrap();
+    agent.shutdown().await.unwrap();
+    let committed = fs::read(path.join("state.json")).unwrap();
+    let owner = FileStore::open(path).unwrap();
+    let snapshot = owner.load().await.unwrap().unwrap();
+    let legacy = tempfile::NamedTempFile::new_in(path).unwrap();
+    let staging = path.join(STAGING);
+    fs::write(&staging, b"partial").unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(FileStore::open(path).is_err());
+    assert!(owner.save(&snapshot).await.is_err());
+    assert_eq!(fs::read(&staging).unwrap(), b"partial");
+    drop(owner);
+
+    let recovered = FileStore::open(path).unwrap();
+    assert!(!staging.exists());
+    assert!(legacy.path().exists());
+    assert_eq!(fs::read(path.join("state.json")).unwrap(), committed);
+    recovered.save(&snapshot).await.unwrap();
+    assert!(!staging.exists());
 }
 
 #[tokio::test]

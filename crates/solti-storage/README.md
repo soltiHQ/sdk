@@ -36,6 +36,11 @@ Use separate directories for different backends. To migrate offline, stop
 the agent, load the source checkpoint, save it through the new backend and
 verify recovery before handing over the workload.
 
+FileStore reserves `.solti-state.json.tmp` for writes. After acquiring the
+lock, it removes an interrupted write at that path and reads only `state.json`
+for recovery. An unsafe staging file prevents opening the store. Older random
+`.tmp*` files are left untouched because their origin is unknown.
+
 Inputs and outputs remain in cleartext, including database journals. Store
 secret references in payloads. Storage failures close admission. On recovery
 incomplete commands can have external side effects and require a decision
