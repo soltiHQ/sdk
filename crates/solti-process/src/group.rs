@@ -119,7 +119,10 @@ impl Group {
         let stdin = input
             .map(ChildStdin::from_std)
             .transpose()
-            .map_err(Error::Write)?;
+            .map_err(|source| Error::Write {
+                source,
+                status: None,
+            })?;
         Ok((group, stdout, stderr, stdin))
     }
 
@@ -393,8 +396,11 @@ pub async fn run(
             write = &mut input, if writing => {
                 writing = false;
                 if let Err(error) = write {
+                    // A child may close stdin before reporting its own exit status.
+                    if error.kind() != io::ErrorKind::BrokenPipe {
+                        request.take();
+                    }
                     input_error = Some(error);
-                    request.take();
                 }
             }
             status = &mut owner => {
@@ -425,8 +431,11 @@ pub async fn run(
     if let Some(error) = interrupted {
         return Err(error);
     }
-    if let Some(error) = input_error {
-        return Err(Error::Write(error));
+    if let Some(source) = input_error {
+        return Err(Error::Write {
+            source,
+            status: Some(status),
+        });
     }
     Ok(capture.finish(status))
 }

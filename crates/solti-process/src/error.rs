@@ -19,8 +19,14 @@ pub enum Error {
     #[error("process capacity reached")]
     Busy,
     /// The command closed its input pipe early or input delivery failed.
-    #[error("stdin write failed: {0}")]
-    Write(#[source] io::Error),
+    #[error("stdin write failed: {source}")]
+    Write {
+        /// Failure reported by the pipe or an incomplete write at exit.
+        #[source]
+        source: io::Error,
+        /// Leader status, unavailable if setting up the input pipe failed.
+        status: Option<ExitStatus>,
+    },
     /// The OS could not start the requested command.
     #[error("could not start command: {0}")]
     Spawn(#[source] io::Error),

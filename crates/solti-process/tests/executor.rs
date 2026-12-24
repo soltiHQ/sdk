@@ -25,6 +25,39 @@ async fn large_bidirectional_pipes_finish_without_interlocking() {
 }
 
 #[tokio::test]
+async fn early_stdin_close_preserves_late_output_and_exit_status() {
+    for code in [0, 17] {
+        let script = format!("exec 0<&-; /bin/sleep 0.05; echo done >&2; exit {code}");
+        let command = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stdin(vec![42; MAX_STDIN_BYTES])
+            .unwrap()
+            .timeout(Duration::from_secs(4));
+        let mut done = false;
+        let result = command
+            .stream(|stream, line| done |= stream == Stream::Stderr && line == b"done")
+            .await;
+        assert!(matches!(
+            result,
+            Err(Error::Write { source, status: Some(status) })
+                if source.kind() == std::io::ErrorKind::BrokenPipe && status.code() == Some(code)
+        ));
+        assert!(done);
+    }
+}
+
+#[tokio::test]
+async fn timeout_still_stops_a_child_that_closed_stdin() {
+    let command = Command::new("/bin/sh")
+        .args(["-c", "exec 0<&-; exec /bin/sleep 20"])
+        .secret_stdin(vec![42; MAX_STDIN_BYTES])
+        .unwrap()
+        .timeout(Duration::from_millis(200))
+        .grace(Duration::ZERO);
+    assert!(matches!(command.run().await, Err(Error::Timeout)));
+}
+
+#[tokio::test]
 async fn binary_secret_stays_private_even_when_the_child_echoes_it() {
     let data = b"first\0line\nsecond\xff";
     let command = Command::new("/bin/cat").secret_stdin(data).unwrap();

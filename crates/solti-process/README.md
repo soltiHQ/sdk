@@ -114,7 +114,11 @@ A mock can inspect the local program, literal arguments, child environment and w
 
 ## Private analysis and stdin
 
-Both `stdin` and `secret_stdin` accept up to 1 MiB, write concurrently with output processing, and close the input pipe when done. A short delivery is an error. Cancellation closes the pipe and requests graceful termination. Clones share a buffer zeroized when the last command is dropped. The caller controls its original bytes.
+Both `stdin` and `secret_stdin` accept up to 1 MiB. The executor writes input while draining output and closes the pipe when the write finishes. A successful write means the pipe accepted the bytes. The child may have read only some of them. Command clones share a buffer zeroized on final drop. The caller owns the original bytes.
+
+If the child closes stdin early (`BrokenPipe`), the executor keeps draining output and waits for the child to exit. An incomplete write returns `Error::Write { source, status }` even on exit code 0. The status includes the exit code or terminating signal. It is `None` if setting up the input pipe failed.
+
+By default, a child that closes stdin and keeps running can hold a `Local` slot indefinitely. Set `Command::timeout` or use `run_until` to bound the wait. Timeout and cancellation still request group termination and take precedence over an incomplete write. Other write errors request termination immediately.
 
 `secret_stdin` disables capture and publication, including on mock replay. `inspect_until` on a command or local executor gives a trusted in-process analyzer bounded raw lines before publication policy. Restrict this callback to local processing. It can see sensitive content even when the output is completely suppressed.
 

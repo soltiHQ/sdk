@@ -131,6 +131,11 @@ impl Command {
     /// Replaces stdin with a bounded byte sequence, including embedded NUL.
     /// Writes run concurrently with pipe reads and close the pipe at EOF.
     ///
+    /// If the child closes stdin early, execution continues until exit,
+    /// cancellation or the configured [timeout](Self::timeout). There is no
+    /// default deadline. An incomplete write returns [`Error::Write`] with the
+    /// child's status even if it exited successfully.
+    ///
     /// # Errors
     /// Rejects inputs longer than [`MAX_STDIN_BYTES`] before copying.
     pub fn stdin(mut self, bytes: impl AsRef<[u8]>) -> Result<Self, Error> {
@@ -142,7 +147,8 @@ impl Command {
         Ok(self)
     }
 
-    /// Writes sensitive stdin and disables all output publication and capture.
+    /// Writes sensitive input with the same delivery rules as [`Self::stdin`].
+    /// Disables all output publication and capture.
     /// This remains in force if stdin is later replaced. A trusted local
     /// [inspector](Self::inspect_until) can still see raw bytes. Command clones
     /// share one input buffer, zeroized on final drop. The caller owns its source.
