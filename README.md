@@ -17,6 +17,7 @@ adapters target macOS and Linux.
 cargo run --locked -p solti --example local
 cargo run --locked -p solti --features process --example probe
 cargo run --locked -p solti --features agent --example agent
+cargo run --locked -p solti --features agent,tracing --example agent_errors
 task ci/consumer
 ```
 
@@ -50,6 +51,9 @@ With the `agent` feature the same function can be registered using
 `catalog.command("double", 1, double)?`. Use `catalog.resource` for
 idempotent convergence. The [agent example](crates/solti/examples/agent.rs)
 demonstrates both modes and repairs simulated drift without a control plane.
+The [error reporting example](crates/solti/examples/agent_errors.rs) uses
+`ctx.emit()` and `tracing` to log a simulated disk error to stderr. The JSON
+receipt on stdout contains only the failure class `application` as the reason.
 
 ## Choose an entry point
 

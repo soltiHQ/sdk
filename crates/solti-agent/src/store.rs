@@ -109,7 +109,7 @@ impl Checkpoint {
             {
                 return Err(invalid);
             }
-            let revision = match &record.request {
+            match &record.request {
                 Request::Run { .. } if status.revision.is_none() => {
                     commands += 1;
                     match status.phase {
@@ -124,32 +124,25 @@ impl Checkpoint {
                             if completed.remove(id) => {}
                         _ => return Err(invalid),
                     }
-                    None
                 }
+                // Only the controller knows which saved targets can resume.
                 Request::Apply { revision, .. }
-                    if matches!(
-                        status.phase,
-                        Phase::Running
-                            | Phase::Ready
-                            | Phase::Failed
-                            | Phase::Cancelled
-                            | Phase::Interrupted
-                    ) =>
-                {
-                    Some((*revision, Phase::Running))
-                }
+                    if status.revision == Some(*revision)
+                        && matches!(
+                            status.phase,
+                            Phase::Running
+                                | Phase::Ready
+                                | Phase::Failed
+                                | Phase::Cancelled
+                                | Phase::Interrupted
+                        ) => {}
                 Request::Remove { revision, .. }
-                    if matches!(status.phase, Phase::Stopping | Phase::Removed) =>
+                    if status.revision == Some(*revision)
+                        && matches!(status.phase, Phase::Stopping | Phase::Removed) =>
                 {
-                    Some((*revision, Phase::Removed))
+                    *status = Status::new(id.clone(), Some(*revision), Phase::Removed);
                 }
                 _ => return Err(invalid),
-            };
-            if status.revision != revision.map(|(r, _)| r) {
-                return Err(invalid);
-            }
-            if let Some((revision, phase)) = revision {
-                *status = Status::new(id.clone(), Some(revision), phase);
             }
         }
         if !completed.is_empty()

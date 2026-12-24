@@ -56,6 +56,7 @@ cron = ["dep:solti-cron"]
 workflow = ["dep:solti-workflow"]
 
 [dev-dependencies]
+tracing.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 serde_json.workspace = true
 tempfile.workspace = true
@@ -72,3 +73,7 @@ required-features = ["process"]
 [[example]]
 name = "worker"
 required-features = ["cli", "http", "secrets"]
+
+[[example]]
+name = "agent_errors"
+required-features = ["agent", "tracing"]

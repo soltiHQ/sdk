@@ -101,12 +101,16 @@ impl<S: Store> Controller<S> {
         let mut state = checkpoint.unwrap_or_else(Checkpoint::empty);
         let commands = state.restore(&limits)?;
         let mut resources = BTreeMap::new();
-        for (id, record) in &state.records {
-            if matches!(record.request, Request::Apply { .. }) {
+        for (id, record) in &mut state.records {
+            if let Request::Apply { revision, .. } = &record.request {
                 access.check(&record.request)?;
-                let job = catalog
-                    .prepare(&record.request, limits.payload, &access)
-                    .map_err(|_| AgentError::InvalidCheckpoint)?;
+                let job = match catalog.prepare(&record.request, limits.payload, &access) {
+                    Ok(job) => job,
+                    // Keep the original request and revision without scheduling it.
+                    Err(AgentError::Unsupported) => continue,
+                    Err(_) => return Err(AgentError::InvalidCheckpoint),
+                };
+                record.status = Status::new(id.clone(), Some(*revision), Phase::Running);
                 resources.insert(id.clone(), job);
             }
         }
@@ -264,11 +268,25 @@ impl<S: Store> Controller<S> {
     }
 
     fn status(&self, id: &str) -> Reply {
-        self.state
-            .records
-            .get(id)
-            .map(|r| r.status.clone())
-            .ok_or(AgentError::NotFound)
+        let record = self.state.records.get(id).ok_or(AgentError::NotFound)?;
+        // A retained Apply without a job was unsupported at startup. Never
+        // return an old observation or subscribe a waiter to a missing job.
+        if let Request::Apply {
+            operation,
+            version,
+            revision,
+            ..
+        } = &record.request
+            && !self.resources.contains_key(id)
+        {
+            return Err(AgentError::UnsupportedResource {
+                id: id.to_owned(),
+                operation: operation.clone(),
+                version: *version,
+                revision: *revision,
+            });
+        }
+        Ok(record.status.clone())
     }
 
     async fn dispatch(&mut self, request: Request) -> Reply {
@@ -285,7 +303,7 @@ impl<S: Store> Controller<S> {
         if let Some(record) = known
             && record.request == request
         {
-            return Ok(record.status.clone());
+            return self.status(&id);
         }
         match request {
             Request::Status { .. } => self.status(&id),

@@ -34,7 +34,8 @@
 //! An optional [store](Store) records intent **before** scheduling work.
 //! After recovery, incomplete commands become [interrupted](Phase::Interrupted).
 //! Their side effects may exist. Decide how to recover them in the application.
-//! Desired resources resume automatically.
+//! Saved resources resume when their operation and version are registered.
+//! Other targets retain their revision and report [`AgentError::UnsupportedResource`].
 //!
 //! Request inputs and handler outputs cross the trust boundary and can enter
 //! the checkpoint. Store secret references in these fields. Authorize callers,
@@ -150,8 +151,9 @@ impl Agent {
     /// Read one currently retained command or resource snapshot.
     ///
     /// # Errors
-    /// Returns [not found](AgentError::NotFound) for unknown or evicted IDs
-    /// and propagates [dispatch](Self::dispatch) errors.
+    /// Returns [not found](AgentError::NotFound) for unknown or evicted IDs,
+    /// [unsupported](AgentError::UnsupportedResource) for a saved resource
+    /// missing from the current catalog, or a [dispatch](Self::dispatch) error.
     pub async fn status(&self, id: impl AsRef<str>) -> Result<Status, AgentError> {
         self.dispatch(Request::status(id).map_err(|_| AgentError::InvalidRequest)?)
             .await
@@ -371,13 +373,15 @@ impl<S: Store> AgentBuilder<S> {
         self
     }
 
-    /// Validates limits, restores any saved state and starts the controller.
+    /// Validates limits, restores saved state and starts the controller.
+    /// A saved resource with no matching handler stays idle until a newer
+    /// revision replaces it or a later startup supplies the handler.
     /// Requires an entered Tokio runtime with the time driver enabled.
     ///
     /// # Errors
     ///
-    /// Returns an error on invalid configuration, unavailable storage, or
-    /// checkpoints incompatible with the configured catalog and bounds.
+    /// Fails on invalid configuration, storage failure, an invalid checkpoint,
+    /// a denied saved target or invalid input for a registered resource.
     pub async fn build(self) -> Result<Agent, AgentError> {
         let limits = &self.limits;
         let keys = limits

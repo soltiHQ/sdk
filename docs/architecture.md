@@ -99,7 +99,11 @@ A failed save closes admission and triggers shutdown. An incomplete command
 recovers as `Interrupted`. The application must determine whether an external
 side effect occurred before retrying. The oldest completed command can be
 evicted to admit a new one. Redelivery after eviction may execute again.
-Reconcile uses the latest desired state on restart.
+On restart, the agent checks authorization for every saved target. Only
+resources supported by the current catalog enter reconciliation. An
+[unsupported target](../crates/solti-agent/README.md#recovery) retains its
+request and revision. Reads and redeliveries report `unsupported` until a
+newer revision supersedes it or a later startup restores its handler.
 
 The optional [FileStore](../crates/solti-storage) uses a dedicated
 directory, a single cooperating writer, a 128 MiB JSON snapshot, an atomic

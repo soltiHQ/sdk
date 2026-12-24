@@ -198,6 +198,83 @@ async fn restored_resource_uses_the_current_catalog_timeout() -> Result<(), Agen
     restored.shutdown().await
 }
 
+#[tokio::test(start_paused = true)]
+async fn missing_version_isolates_only_its_saved_resource() -> Result<(), AgentError> {
+    async fn start(db: &Backend, versions: &[u32]) -> Result<Agent, AgentError> {
+        let mut catalog = Catalog::new();
+        for &version in versions {
+            catalog.resource("ensure", version, |_: Context, n: u32| async move {
+                Ok::<_, ()>(n)
+            })?;
+        }
+        Agent::builder(catalog).store(db.clone()).build().await
+    }
+
+    let db = Backend::default();
+    let initial = start(&db, &[1, 2]).await?;
+    initial.dispatch_and_wait(resource()).await?;
+    initial
+        .dispatch(Request::apply("live", "ensure", 2, 1, 42).unwrap())
+        .await?;
+    initial.shutdown().await?;
+    let saved = db.0.lock().unwrap().as_ref().unwrap()["records"]["state"].clone();
+
+    let agent = start(&db, &[2]).await?;
+    assert_eq!(agent.wait_for("live").await?.output, Some(json!(42)));
+    let error = agent.status("state").await.unwrap_err();
+    assert_eq!(error.code(), "unsupported");
+    assert!(matches!(
+        error,
+        AgentError::UnsupportedResource { id, operation, version: 1, revision: 8 }
+            if id == "state" && operation == "ensure"
+    ));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for reply in [
+            agent.wait_for("state").await,
+            agent.dispatch_and_wait(resource()).await,
+        ] {
+            assert!(matches!(reply, Err(AgentError::UnsupportedResource { .. })));
+        }
+    })
+    .await
+    .expect("an unavailable resource must not wait for an attempt");
+
+    let apply = |revision: u64| Request::apply("state", "ensure", 2, revision, 9).unwrap();
+    assert!(matches!(
+        agent.dispatch(apply(7)).await,
+        Err(AgentError::Stale)
+    ));
+    assert!(matches!(
+        agent.dispatch(apply(8)).await,
+        Err(AgentError::Conflict)
+    ));
+    agent.shutdown().await?;
+
+    assert_eq!(
+        db.0.lock().unwrap().as_ref().unwrap()["records"]["state"],
+        saved
+    );
+    let resumed = start(&db.fork(), &[1, 2]).await?;
+    let done = resumed.wait_for("state").await?;
+    assert_eq!(done.revision, Some(8));
+    assert_eq!(done.output, Some(json!(7)));
+    resumed.shutdown().await?;
+
+    let updated = start(&db.fork(), &[2]).await?;
+    assert_eq!(
+        updated.dispatch_and_wait(apply(9)).await?.output,
+        Some(json!(9))
+    );
+    updated.shutdown().await?;
+
+    let empty = start(&db, &[]).await?;
+    let removed = empty
+        .dispatch_and_wait(Request::remove("state", 9).unwrap())
+        .await?;
+    assert_eq!(removed.phase, Phase::Removed);
+    empty.shutdown().await
+}
+
 #[tokio::test]
 async fn refuse_incompatible_checkpoint_before_executing_any_handlers() {
     let db = Backend::default();
@@ -216,13 +293,6 @@ async fn refuse_incompatible_checkpoint_before_executing_any_handlers() {
         .unwrap();
     agent.dispatch(resource()).await.unwrap();
     agent.shutdown().await.unwrap();
-    assert!(matches!(
-        Agent::builder(Catalog::new())
-            .store(db.clone())
-            .build()
-            .await,
-        Err(AgentError::InvalidCheckpoint)
-    ));
     let calls = Arc::new(AtomicUsize::new(0));
     let catalog = || {
         let count = calls.clone();
@@ -243,7 +313,7 @@ async fn refuse_incompatible_checkpoint_before_executing_any_handlers() {
             .await,
         Err(AgentError::InvalidCheckpoint)
     ));
-    for bad in ["schema", "revision", "id", "size", "duplicate"] {
+    for bad in ["schema", "revision", "id", "size", "input", "duplicate"] {
         let damaged = db.fork();
         {
             let mut guard = damaged.0.lock().unwrap();
@@ -252,6 +322,7 @@ async fn refuse_incompatible_checkpoint_before_executing_any_handlers() {
                 "schema" => snapshot["schema"] = json!(999),
                 "revision" => snapshot["records"]["state"]["status"]["revision"] = json!(9),
                 "id" => snapshot["records"]["state"]["request"]["id"] = json!("other"),
+                "input" => snapshot["records"]["state"]["request"]["input"] = json!("not a u32"),
                 "size" => {
                     snapshot["records"]["state"]["request"]["input"] = json!("x".repeat(65537))
                 }
@@ -540,13 +611,15 @@ async fn restored_desired_state_checks_current_host_authorization_before_recover
     first.dispatch_and_wait(resource()).await.unwrap();
     first.shutdown().await.unwrap();
     let before = db.0.lock().unwrap().clone();
-    let denied = Agent::builder(catalog())
-        .store(db.clone())
-        .authorize(|_: &Request| false)
-        .build()
-        .await;
-    assert!(matches!(denied, Err(AgentError::Unauthorized)));
-    assert_eq!(before, *db.0.lock().unwrap());
+    for operations in [catalog(), Catalog::new()] {
+        let denied = Agent::builder(operations)
+            .store(db.clone())
+            .authorize(|_: &Request| false)
+            .build()
+            .await;
+        assert!(matches!(denied, Err(AgentError::Unauthorized)));
+        assert_eq!(before, *db.0.lock().unwrap());
+    }
 }
 
 #[tokio::test]

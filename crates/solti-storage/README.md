@@ -39,4 +39,6 @@ verify recovery before handing over the workload.
 Inputs and outputs remain in cleartext, including database journals. Store
 secret references in payloads. Storage failures close admission. On recovery
 incomplete commands can have external side effects and require a decision
-from the application. Desired state resumes automatically.
+from the application. [Supported resources resume automatically](../solti-agent/README.md#recovery).
+Other saved targets retain their revisions until a matching handler returns
+or a newer revision replaces them.

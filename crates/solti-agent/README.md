@@ -49,9 +49,12 @@ agent.shutdown().await?;
 - `is_ready()` checks whether the local inbox is open and has capacity.
   Observe controller failure with `wait()`. Await `shutdown()` for the drain
   and final checkpoint. A stopped workload can return a successful result
-  during cleanup. Inspect `stop_requested` alongside its phase. Desired targets
-  not launched before shutdown are saved as `Cancelled`, not `Running`; their
-  revisions remain available for reconciliation on restart.
+  during cleanup. Inspect `stop_requested` alongside its phase. Pending passes
+  cancelled by shutdown keep their desired revision for the next startup.
+- A handler error produces `Failure::Application`. Use `ctx.emit()` for a safe
+  diagnostic and configure `Agent::builder(catalog).output(...)` to receive it.
+  The default sink discards records. The [tracing example](../solti/examples/agent_errors.rs)
+  logs the message locally and prints the receipt separately.
 
 ## Trust and validation
 
@@ -76,6 +79,15 @@ State is volatile unless a [Store](src/store.rs) is configured. Saves serialize
 through one controller. Slow storage delays requests and cancellation. A failed
 save closes admission. Protect stored inputs and outputs. The agent records
 intent before running work. After a crash incomplete commands become
-`Interrupted` and may already have affected external state. Restored desired
-resources converge again using the current catalog's timeouts. See the
-[working example](../solti/examples/agent.rs).
+`Interrupted` and may already have affected external state. Supported
+resources resume with the current catalog's timeouts.
+
+A saved `Apply` without a matching resource handler keeps its input, revision
+and resource slot. Other resources continue to run. Status reads, waits and
+exact redeliveries return `AgentError::UnsupportedResource` with the ID,
+operation, version and revision. Podium receives only `unsupported`.
+
+For example, if `backup` v1 at revision 7 is missing, send a supported v2
+`Apply` or a `Remove` at revision 8. Restarting with v1 registered also
+resumes the original target if it is still current. Corrupt snapshots,
+denied targets and invalid inputs for registered resources still fail startup.

@@ -26,6 +26,18 @@ pub enum AgentError {
     /// The name, version or invocation kind is unsupported.
     #[error("unknown operation or version")]
     Unsupported,
+    /// The current catalog cannot run this saved resource. Its intent is retained.
+    #[error("unsupported resource {id:?}, operation {operation:?} v{version}, revision {revision}")]
+    UnsupportedResource {
+        /// Stable resource identity.
+        id: String,
+        /// Saved operation name.
+        operation: String,
+        /// Saved operation version.
+        version: u32,
+        /// Last accepted revision.
+        revision: u64,
+    },
     /// The registered operation could not decode the supplied input.
     #[error("invalid input for operation")]
     InvalidInput,
@@ -74,7 +86,7 @@ impl AgentError {
             Self::Unauthorized => "unauthorized",
             Self::InvalidSchema => "invalid_schema",
             Self::Duplicate => "duplicate",
-            Self::Unsupported => "unsupported",
+            Self::Unsupported | Self::UnsupportedResource { .. } => "unsupported",
             Self::InvalidInput => "invalid_input",
             Self::PayloadLimit => "payload_limit",
             Self::Conflict => "conflict",
