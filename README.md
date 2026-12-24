@@ -9,7 +9,7 @@ Local alpha `0.1.0-alpha.1`. This branch starts a new API line. Existing
 
 ## Start locally
 
-Cargo downloads [Tenure 0.0.1](https://crates.io/crates/tenure/0.0.1) from
+Cargo downloads [Tenure 0.0.2](https://crates.io/crates/tenure/0.0.2) from
 crates.io. The SDK workspace has publication disabled. The optional Unix
 adapters target macOS and Linux.
 

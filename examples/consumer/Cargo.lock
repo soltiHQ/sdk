@@ -517,9 +517,9 @@ dependencies = [
 
 [[package]]
 name = "tenure"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d134a5975cf2e4ce8e65df9813ae02d3c7ef9656962ae423f5ab880aff5855f"
+checksum = "19672efdd250f3db5ea251dafc5639046e45d8a47ed1f0e1ce30c470ae813c58"
 dependencies = [
  "fastrand",
  "thiserror",

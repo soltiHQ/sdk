@@ -2,7 +2,7 @@
 
 Локальный срез `0.1.0-alpha.1`, минимальная версия Rust 1.100.1.
 Ветка SDK `solit-new-sdk`, ветка LMX `codex/solti-new-sdk`.
-SDK использует [Tenure 0.0.1](https://crates.io/crates/tenure/0.0.1) из crates.io.
+SDK использует [Tenure 0.0.2](https://crates.io/crates/tenure/0.0.2) из crates.io.
 [Ревью](review.md) объясняет принятые решения и выявленные риски.
 
 ## Этапы и критерии
