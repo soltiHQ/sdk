@@ -126,12 +126,13 @@ pub(super) async fn run(
         // even when the CLI can no longer confirm the stop.
         let _ = checked(cli.clone().args(["container", "stop", "--timeout=5", id])).await;
     }
-    checked(cli.args(["container", "rm", "--force", "--volumes", id]))
-        .await
-        .map_err(|source| Error::Cleanup {
+    let remove = cli.args(["container", "rm", "--force", "--volumes", id]);
+    if checked(remove.clone()).await.is_err() {
+        checked(remove).await.map_err(|source| Error::Cleanup {
             name: lease.name.clone(),
             source,
         })?;
+    }
     lease.cleanup.armed = false;
     result
 }

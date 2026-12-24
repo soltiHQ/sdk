@@ -44,6 +44,10 @@ case "$2" in
     rm)
         [ "$3" = --force ] && [ "$4" = --volumes ] && [ "$5" = "$id" ] || exit 96
         if [ "$TEST_MODE" = leak ]; then exit 99; fi
+        if [ "$TEST_MODE" = retry ] && [ ! -f attempted ]; then
+            : >attempted
+            exit 99
+        fi
         echo yes >removed ;;
     *) exit 97 ;;
 esac
@@ -162,6 +166,7 @@ async fn isolation_and_real_container_exit_are_visible() {
     assert!(create.ends_with(" check --literal"));
     assert!(!log.contains("container stop"));
     assert!(log.contains("container inspect"));
+    assert_eq!(log.matches("container rm ").count(), 1);
     assert!(dir.path().join("removed").exists());
     engine.drain().await.unwrap();
 }
@@ -219,6 +224,16 @@ async fn timeout_and_failed_stop_always_attempt_removal() {
 }
 
 #[tokio::test]
+async fn transient_removal_failure_retries_once_and_preserves_output() {
+    let (dir, engine) = setup("retry", Limits::default());
+    let output = engine.run("probe").await.unwrap();
+    assert_eq!(output.stdout, b"normal\n");
+    assert_eq!(calls(&dir).matches("container rm ").count(), 2);
+    assert!(dir.path().join("removed").exists());
+    engine.drain().await.unwrap();
+}
+
+#[tokio::test]
 async fn uncertain_identity_or_cleanup_closes_admission_and_retains_recovery_name() {
     for mode in ["invalid", "leak"] {
         let (dir, engine) = setup(mode, Limits::default());
@@ -228,7 +243,10 @@ async fn uncertain_identity_or_cleanup_closes_admission_and_retains_recovery_nam
                 assert_eq!(calls(&dir).lines().count(), 1);
                 name
             }
-            Error::Cleanup { name, .. } if mode == "leak" => name,
+            Error::Cleanup { name, .. } if mode == "leak" => {
+                assert_eq!(calls(&dir).matches("container rm ").count(), 2);
+                name
+            }
             unexpected => panic!("{unexpected}"),
         };
         assert!(name.starts_with("solti-"));
