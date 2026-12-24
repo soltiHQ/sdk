@@ -344,8 +344,7 @@ impl Command {
         inspect: impl FnMut(Stream, &[u8]),
         emit: impl FnMut(Stream, &[u8]),
     ) -> Result<Output, Error> {
-        self.validate()?;
-        group::run(self, None, cancel, inspect, emit).await
+        group::run(self, None, cancel, inspect, emit, group::Cleanup::default()).await
     }
 
     /// Applies this command's real publication policy to mock stdout followed

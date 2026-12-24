@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 use solti::{
     Agent, Catalog, Context,
-    agent::{Phase, Request},
+    agent::{Failure, Phase, Request},
     process::{self, Allowlist, Command},
     runtime::{Output, Record},
     test_util::Recorder,
@@ -21,6 +21,51 @@ fn apply(revision: u64, operation: &str) -> Request {
         revision,
         input: json!(operation),
     }
+}
+
+#[tokio::test]
+async fn attempt_timeout_reaps_before_reply_and_retry() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let started = directory.path().join("started");
+    // Ignore TERM so the process owns its only slot through the entire grace period.
+    let command = Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; >started; exec /bin/sleep 10"])
+        .current_dir(directory.path())
+        .grace(Duration::from_millis(250));
+    let local = process::Local::new(1)?;
+    let executor = local.clone();
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut catalog = Catalog::new();
+    catalog
+        .resource("ensure", 1, move |ctx: Context, _: String| {
+            let retry = started.is_file();
+            if retry {
+                let _ = tx.try_send(executor.available());
+            }
+            let local = executor.clone();
+            let cmd = command.clone();
+            async move {
+                if !retry {
+                    process::run_with(&ctx, &local, &cmd).await?.check()?;
+                }
+                Ok::<_, process::Error>(())
+            }
+        })?
+        .attempt_timeout(Duration::from_millis(500))?;
+    let agent = Agent::builder(catalog)
+        .reconcile_interval(Duration::from_millis(10))
+        .build()
+        .await?;
+
+    let limit = Duration::from_secs(5);
+    let status = timeout(limit, agent.dispatch_and_wait(apply(1, "old"))).await??;
+    let at_reply = local.available();
+    let at_retry = timeout(limit, rx.recv()).await?;
+    agent.shutdown().await?;
+    assert_eq!(status.failure, Some(Failure::Timeout));
+    assert_eq!(at_reply, 1);
+    assert_eq!(at_retry, Some(1));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -121,4 +166,50 @@ async fn new_revision_waits_for_cleanup_of_the_previous_process() {
             (2, "installed".into())
         ]
     );
+}
+
+#[tokio::test]
+async fn finishing_a_handler_stops_all_owners_but_does_not_wait_for_context_clones() {
+    let local = process::Local::new(2).unwrap();
+    let groups = local.clone();
+    let (saved, mut contexts) = mpsc::channel(1);
+    let mut catalog = Catalog::new();
+    catalog
+        .command("work", 1, move |ctx: Context, _: ()| {
+            let local = groups.clone();
+            saved.try_send(ctx.clone()).unwrap();
+            async move {
+                let (ready, mut started) = mpsc::channel(2);
+                for grace in [20, 200] {
+                    let (ctx, local, ready) = (ctx.clone(), local.clone(), ready.clone());
+                    tokio::spawn(async move {
+                        let cmd = Command::new("/bin/sh")
+                            .args(["-c", "trap '' TERM; echo ready; exec /bin/sleep 10"])
+                            .grace(Duration::from_millis(grace));
+                        let _ = process::inspect_with(&ctx, &local, &cmd, |_, _| {
+                            ready.try_send(()).unwrap();
+                        })
+                        .await;
+                    });
+                }
+                started.recv().await.unwrap();
+                started.recv().await.unwrap();
+                Ok::<_, ()>(())
+            }
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog).build().await.unwrap();
+    let request = Request::run("job", "work", 1, ()).unwrap();
+    let done = timeout(Duration::from_secs(4), agent.dispatch_and_wait(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.phase, Phase::Succeeded);
+    assert_eq!(local.available(), 2);
+    let stale = contexts.recv().await.unwrap();
+    assert!(matches!(
+        process::run(&stale, &Command::new("/bin/true")).await,
+        Err(process::Error::Cancelled)
+    ));
+    agent.shutdown().await.unwrap();
 }

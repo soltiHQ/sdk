@@ -34,7 +34,14 @@ agent.shutdown().await?;
   attempt of that version. Waiting for a permit takes no time from the limit.
   Without a limit, attempts can run indefinitely. A zero duration rejects
   the registration. Expiry drops the future and reports `Failure::Timeout`.
-  Give external processes a shorter deadline to allow time for cleanup.
+  With `solti::process::run(&ctx, &command)` or
+  `solti::container::run(&ctx, &engine, "check")`, the agent waits for
+  cleanup before reporting the result, starting another pass on that ID
+  or finishing shutdown. This can extend the wait beyond the attempt
+  timeout or stop grace. Other IDs can still run.
+- Unconfirmed cleanup returns `AgentError::Cleanup` for the affected ID
+  and at shutdown. The ID stays blocked in this agent. Check external
+  state before restarting. Recovery can run the saved target again.
 - Resource handlers compare and apply the desired state on each pass.
   Revisions replace older targets after cleanup. An identical revision is
   idempotent. `Remove` stops management and retains a revision watermark in

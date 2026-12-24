@@ -31,6 +31,8 @@ pub use tenure::{
 
 mod context;
 mod output;
+#[doc(hidden)]
+pub use context::RegisterCleanup;
 pub use context::{Context, ExecutionId, Progress};
 pub use output::{Output, OutputSink, Record, Stream};
 

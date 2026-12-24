@@ -3,10 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use serde_json::Value;
-use solti_runtime::{AttemptError, CancelResult, Completion, Control, Handle, Runtime, TaskError};
+use solti_runtime::{
+    AttemptError, CancelResult, Completion, Control, RegisterCleanup, Runtime, TaskError,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval};
 
@@ -37,10 +41,38 @@ async fn storage_operation<T>(
     }
 }
 
+// Dropping the handler closes the stop channel, including for an adapter
+// running in another task with a cloned Context. The owner holds the reverse
+// channel until its slot is released. Failure survives later successful drops.
+fn cleanup_scope() -> (Arc<RegisterCleanup>, watch::Receiver<bool>) {
+    let (tx, owners) = watch::channel(true);
+    let stop = OnceLock::new();
+    let register: Arc<RegisterCleanup> = Arc::new(move || {
+        let tx = tx.clone();
+        let mut stopped = stop.get_or_init(|| watch::Sender::new(())).subscribe();
+        (
+            Box::new(move |confirmed| {
+                if !confirmed {
+                    tx.send_replace(false);
+                }
+            }),
+            Box::pin(async move {
+                let _ = stopped.changed().await;
+            }),
+        )
+    });
+    (register, owners)
+}
+
 struct Active {
     revision: Option<u64>,
-    control: Control,
+    // No control remains when cleanup failed. Keep the key reserved.
+    control: Option<Control>,
+    superseded: Option<watch::Sender<Option<Reply>>>,
 }
+
+type Finished = (Completion<Value, Failure>, bool);
+type Pending = Pin<Box<dyn Future<Output = Finished> + Send + Sync>>;
 
 pub(super) struct Controller<S> {
     catalog: Catalog,
@@ -53,7 +85,7 @@ pub(super) struct Controller<S> {
     commands: usize,
     resources: BTreeMap<String, Job>,
     active: BTreeMap<String, Active>,
-    completions: FuturesUnordered<Handle<Value, Failure>>,
+    completions: FuturesUnordered<Pending>,
 }
 
 impl<S: Store> Controller<S> {
@@ -109,13 +141,14 @@ impl<S: Store> Controller<S> {
         let result = self.serve(&mut inbox, stop).await;
         inbox.close();
         drop(inbox);
-        if let Err(error) = &result {
-            self.fail_waiters(error);
-        }
         self.runtime.shutdown(self.limits.grace).await;
         // A failed save left an unconfirmed mutation in memory. Never flush it
         // on shutdown or allow any further work against it.
-        result?;
+        if let Err(error) = result {
+            while self.completions.next().await.is_some() {}
+            self.fail_waiters(&error);
+            return Err(error);
+        }
         while let Some(done) = self.completions.next().await {
             self.complete(done, true)?;
         }
@@ -148,11 +181,19 @@ impl<S: Store> Controller<S> {
             });
             sender.send_replace(Some(reply));
         }
+        if !self.active.is_empty() {
+            return Err(AgentError::Cleanup);
+        }
         Ok(())
     }
 
     fn fail_waiters(&mut self, error: &AgentError) {
-        for sender in std::mem::take(&mut self.waiters).into_values() {
+        for sender in self
+            .active
+            .values_mut()
+            .filter_map(|a| a.superseded.take())
+            .chain(std::mem::take(&mut self.waiters).into_values())
+        {
             sender.send_replace(Some(Err(error.clone())));
         }
     }
@@ -189,7 +230,7 @@ impl<S: Store> Controller<S> {
             tokio::select! {
                 _ = stop.changed() => return Ok(()),
                 Some(done) = self.completions.next(), if !self.completions.is_empty() => {
-                    let id = done.key.as_str().to_owned();
+                    let id = done.0.key.as_str().to_owned();
                     if self.complete(done, *stop.borrow())? {
                         self.save().await?;
                     }
@@ -233,6 +274,13 @@ impl<S: Store> Controller<S> {
     async fn dispatch(&mut self, request: Request) -> Reply {
         self.access.check(&request)?;
         let id = request.id().to_owned();
+        if self
+            .active
+            .get(&id)
+            .is_some_and(|active| active.control.is_none())
+        {
+            return Err(AgentError::Cleanup);
+        }
         let known = self.state.records.get(&id);
         if let Some(record) = known
             && record.request == request
@@ -246,8 +294,8 @@ impl<S: Store> Controller<S> {
                 if old.status.revision.is_some() {
                     return Err(AgentError::Conflict);
                 }
-                if let Some(active) = self.active.get(&id)
-                    && active.control.cancel(self.limits.grace) == CancelResult::Accepted
+                if let Some(control) = self.active.get(&id).and_then(|a| a.control.as_ref())
+                    && control.cancel(self.limits.grace) == CancelResult::Accepted
                 {
                     let record = self.state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
                     record.status.phase = Phase::Stopping;
@@ -322,7 +370,7 @@ impl<S: Store> Controller<S> {
             }
         };
         let status = Status::new(id.clone(), Some(revision), phase);
-        self.state.records.insert(
+        let previous = self.state.records.insert(
             id.clone(),
             Record {
                 request,
@@ -330,13 +378,18 @@ impl<S: Store> Controller<S> {
             },
         );
         self.save().await?;
-        if let Some(sender) = self.waiters.remove(&id) {
-            sender.send_replace(Some(Err(AgentError::Stale)));
-        }
-        if let Some(active) = self.active.get(&id) {
-            // Coalesce updates until the previous owner has completed cleanup.
-            // The completion handler will read the newest durable revision.
-            let _ = active.control.cancel(self.limits.grace);
+        if let Some(active) = self.active.get_mut(&id) {
+            // Only the revision that actually ran can have external owners.
+            if let Some(sender) = self.waiters.remove(&id) {
+                if previous.and_then(|r| r.status.revision) == active.revision {
+                    active.superseded = Some(sender);
+                } else {
+                    sender.send_replace(Some(Err(AgentError::Stale)));
+                }
+            }
+            if let Some(control) = &active.control {
+                let _ = control.cancel(self.limits.grace);
+            }
         } else if let Some(job) = self.resources.get(&id) {
             self.launch(id, job.clone())?;
         }
@@ -344,9 +397,12 @@ impl<S: Store> Controller<S> {
     }
 
     fn launch(&mut self, id: String, job: Job) -> Exit {
+        let (cleanup, mut owners) = cleanup_scope();
         let handle = match job.timeout {
-            Some(limit) => self.runtime.submit_with_timeout(id.clone(), job, (), limit),
-            None => self.runtime.submit(id.clone(), job, ()),
+            Some(limit) => self
+                .runtime
+                .submit_with_timeout(id.clone(), job, cleanup, limit),
+            None => self.runtime.submit(id.clone(), job, cleanup),
         }
         .map_err(|_| AgentError::Runtime)?;
         let record = self.state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
@@ -356,10 +412,16 @@ impl<S: Store> Controller<S> {
             id,
             Active {
                 revision,
-                control: handle.control(),
+                control: Some(handle.control()),
+                superseded: None,
             },
         );
-        self.completions.push(handle);
+        self.completions.push(Box::pin(async move {
+            let done = handle.await;
+            while owners.changed().await.is_ok() {}
+            let confirmed = *owners.borrow();
+            (done, confirmed)
+        }));
         Ok(())
     }
 
@@ -378,13 +440,25 @@ impl<S: Store> Controller<S> {
 
     /// Command terminals need a durable save. Resource observations are
     /// transient and rechecked on startup, including after a clean shutdown.
-    fn complete(
-        &mut self,
-        done: Completion<Value, Failure>,
-        closing: bool,
-    ) -> Result<bool, AgentError> {
+    fn complete(&mut self, (done, confirmed): Finished, closing: bool) -> Result<bool, AgentError> {
         let id = done.key.as_str().to_owned();
-        let active = self.active.remove(&id).ok_or(AgentError::Runtime)?;
+        let mut active = self.active.remove(&id).ok_or(AgentError::Runtime)?;
+        if let Some(sender) = active.superseded.take() {
+            let error = if confirmed {
+                AgentError::Stale
+            } else {
+                AgentError::Cleanup
+            };
+            sender.send_replace(Some(Err(error)));
+        }
+        if !confirmed {
+            if let Some(sender) = self.waiters.remove(&id) {
+                sender.send_replace(Some(Err(AgentError::Cleanup)));
+            }
+            active.control = None;
+            self.active.insert(id, active);
+            return Ok(false);
+        }
         let record = self.state.records.get_mut(&id).ok_or(AgentError::Runtime)?;
         if active.revision != record.status.revision {
             if let Some(job) = self.resources.get(&id) {

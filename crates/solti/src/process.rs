@@ -1,5 +1,10 @@
 //! Run a local command inline in any workload.
 //!
+//! With an agent context, the built-in process functions (including
+//! [`Local`]) register group cleanup before starting a child. The agent waits
+//! for it even if the handler is dropped. Custom [`Executor`] implementations
+//! remain responsible for their own cancellation and cleanup.
+//!
 //! ```
 //! use solti::{Context, process::{self, Command}};
 //!
@@ -36,7 +41,7 @@ pub async fn run_with(
     command: &Command,
 ) -> Result<Output, Error> {
     executor
-        .execute(command, ctx.cancelled(), forward(ctx))
+        .execute_tracked(command, ctx.cancelled(), forward(ctx), cleanup(ctx)?)
         .await
 }
 
@@ -51,9 +56,15 @@ pub async fn inspect(
     command: &Command,
     inspect: impl FnMut(Stream, &[u8]),
 ) -> Result<Output, Error> {
-    command
-        .inspect_until(ctx.cancelled(), inspect, forward(ctx))
-        .await
+    inspect_tracked(
+        command,
+        None,
+        ctx.cancelled(),
+        inspect,
+        forward(ctx),
+        cleanup(ctx)?,
+    )
+    .await
 }
 
 /// Runs [`inspect`] under a shared local process budget. The callback sees
@@ -67,9 +78,19 @@ pub async fn inspect_with(
     command: &Command,
     inspect: impl FnMut(Stream, &[u8]),
 ) -> Result<Output, Error> {
-    local
-        .inspect_until(command, ctx.cancelled(), inspect, forward(ctx))
-        .await
+    inspect_tracked(
+        command,
+        Some(local),
+        ctx.cancelled(),
+        inspect,
+        forward(ctx),
+        cleanup(ctx)?,
+    )
+    .await
+}
+
+fn cleanup(ctx: &Context) -> Result<Cleanup, Error> {
+    ctx.register_cleanup(Error::Cancelled).map(Cleanup::new)
 }
 
 fn forward(ctx: &Context) -> impl FnMut(Stream, &[u8]) + Send + '_ {

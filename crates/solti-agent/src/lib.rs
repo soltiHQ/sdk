@@ -172,9 +172,15 @@ impl Agent {
     /// the future after admission detaches the observer. To stop work explicitly,
     /// dispatch a cancellation or removal.
     ///
+    /// The agent waits for process and container cleanup registered through
+    /// the attempt context. This can take longer than the attempt timeout or
+    /// cancellation grace. Other IDs continue independently.
+    ///
     /// # Errors
     /// Propagates [dispatch](Self::dispatch) errors and returns
     /// [stale](AgentError::Stale) on superseding resource revisions.
+    /// [Unconfirmed cleanup](AgentError::Cleanup) blocks this ID for the
+    /// lifetime of this agent.
     pub async fn dispatch_and_wait(&self, request: Request) -> Result<Status, AgentError> {
         self.send(request, true).await
     }
@@ -224,7 +230,8 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// Returns an error if the controller failed or its final save did not complete.
+    /// Returns an error if the controller failed, managed cleanup could not
+    /// be confirmed or the final save did not complete.
     pub async fn shutdown(&self) -> Result<(), AgentError> {
         self.stop.send_replace(true);
         self.wait().await
@@ -358,6 +365,7 @@ impl<S: Store> AgentBuilder<S> {
     }
 
     /// Cooperative stop budget for cancel, replacement and shutdown (default 5 seconds).
+    /// Registered external owners can take longer to finish cleanup.
     pub fn grace(mut self, grace: Duration) -> Self {
         self.limits.grace = grace;
         self

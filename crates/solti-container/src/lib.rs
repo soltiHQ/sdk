@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-use solti_process::Command;
+use solti_process::{Cleanup, Command};
 pub use solti_process::{Output, Stream};
 pub use template::{Limits, Template};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -175,6 +175,16 @@ impl Engine {
         name: &str,
         cancel: impl Future<Output = ()>,
     ) -> Result<Output, Error> {
+        self.run_tracked(name, cancel, Cleanup::default()).await
+    }
+
+    #[doc(hidden)]
+    pub async fn run_tracked(
+        &self,
+        name: &str,
+        cancel: impl Future<Output = ()>,
+        cleanup: Cleanup,
+    ) -> Result<Output, Error> {
         let template = self.templates.get(name).ok_or(Error::Denied)?.clone();
         self.cli.validate().map_err(Error::Process)?;
         let mut cancel = pin!(cancel);
@@ -196,8 +206,8 @@ impl Engine {
         let lease = Lease {
             name: format!("solti-{:032x}", u128::from_be_bytes(bytes)),
             unresolved: self.unresolved.clone(),
-            armed: false,
             _permit: permit,
+            cleanup,
         };
         let (tx, stop) = oneshot::channel();
         let mut owner = tokio::spawn(lifecycle::run(self.cli.clone(), template, lease, stop));
@@ -242,13 +252,13 @@ impl Engine {
 struct Lease {
     name: String,
     unresolved: Arc<Mutex<Vec<String>>>,
-    armed: bool,
     _permit: OwnedSemaphorePermit,
+    cleanup: Cleanup,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if self.armed {
+        if self.cleanup.armed {
             self.unresolved
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

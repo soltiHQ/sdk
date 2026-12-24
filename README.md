@@ -69,7 +69,7 @@ schedules an inline two-step check with a shared cancellation context.
 | [solti-process](crates/solti-process) | `process` | `Command`, `Allowlist`, `Local`, `Executor`, `process::run_with` and `inspect_with` |
 | [solti-cron](crates/solti-cron) | `cron` | `Cron::next_after` and `tick` in UTC |
 | [solti-workflow](crates/solti-workflow) | `workflow` | `then(first, second)` as a workload |
-| [solti-container](crates/solti-container) | `container` | `Engine::allow` and `run_until` for pinned local templates |
+| [solti-container](crates/solti-container) | `container` | `Engine::allow`, `Engine::run_until`, `container::run` with an agent context |
 | [solti-model](crates/solti-model) | `model` | `Request`, `Status::decode_output` and validated IDs |
 | [solti-agent](crates/solti-agent) | `agent`, `schema` | `Catalog`, `Agent::dispatch_and_wait`, `Store` and local authorization |
 | [solti-storage](crates/solti-storage) | `storage`, `sqlite` | `FileStore` and `SqliteStore` |

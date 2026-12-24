@@ -35,7 +35,7 @@ pub use solti_agent::{Agent, Catalog};
 #[cfg(feature = "cli")]
 pub use solti_cli as cli;
 #[cfg(feature = "container")]
-pub use solti_container as container;
+pub mod container;
 #[cfg(feature = "cron")]
 pub use solti_cron as cron;
 #[cfg(feature = "model")]

@@ -56,6 +56,9 @@ pub enum AgentError {
     /// Runtime unexpectedly rejected or lost previously accepted work.
     #[error("agent runtime unavailable")]
     Runtime,
+    /// An external owner could not confirm cleanup. This ID stays blocked.
+    #[error("external cleanup was not confirmed")]
+    Cleanup,
     /// Controller is no longer accepting requests.
     #[error("agent closed")]
     Closed,
@@ -82,6 +85,7 @@ impl AgentError {
             Self::InvalidCheckpoint => "invalid_checkpoint",
             Self::Storage(_) => "storage",
             Self::Runtime => "runtime",
+            Self::Cleanup => "cleanup",
             Self::Closed => "closed",
         }
     }

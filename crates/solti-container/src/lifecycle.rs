@@ -52,7 +52,7 @@ async fn start(
     cli: &Command,
     template: &Template,
     id: &str,
-    stop: oneshot::Receiver<()>,
+    stop: impl Future<Output = ()>,
 ) -> Result<Output, Error> {
     let mut command = cli
         .clone()
@@ -61,16 +61,11 @@ async fn start(
     for secret in &template.secrets {
         command = command.redact(&**secret);
     }
-    let mut output = command
-        .run_until(async {
-            let _ = stop.await;
-        })
-        .await
-        .map_err(|e| match e {
-            ProcessError::Cancelled => Error::Cancelled,
-            ProcessError::Timeout => Error::Timeout,
-            other => Error::Process(other),
-        })?;
+    let mut output = command.run_until(stop).await.map_err(|e| match e {
+        ProcessError::Cancelled => Error::Cancelled,
+        ProcessError::Timeout => Error::Timeout,
+        other => Error::Process(other),
+    })?;
     // A failed CLI or a lost daemon connection must not masquerade as a
     // completed application. Confirm the state by immutable container ID.
     let report = checked(cli.clone().args([
@@ -104,11 +99,11 @@ pub(super) async fn run(
     }
     // Never remove by a guessed name or parse a partial ID after failure.
     // Keep a recovery name from before create until explicit confirmation.
-    lease.armed = true;
+    lease.cleanup.armed = true;
     let response = match checked(create(&cli, &template, &lease.name)).await {
         Ok(output) => output,
         Err(e @ ProcessError::Spawn(_)) => {
-            lease.armed = false;
+            lease.cleanup.armed = false;
             return Err(Error::Process(e));
         }
         Err(e) => {
@@ -124,6 +119,7 @@ pub(super) async fn run(
             name: lease.name.clone(),
             source: None,
         })?;
+    let stop = lease.cleanup.until_stopped(stop);
     let result = start(&cli, &template, id, stop).await;
     if result.is_err() {
         // Try graceful daemon shutdown first. Always attempt forced removal,
@@ -136,6 +132,6 @@ pub(super) async fn run(
             name: lease.name.clone(),
             source,
         })?;
-    lease.armed = false;
+    lease.cleanup.armed = false;
     result
 }

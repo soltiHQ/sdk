@@ -2,6 +2,11 @@
 
 Run fixed host-approved operations with a local Docker-compatible CLI. This adapter uses `solti-process` for subprocess ownership, deadlines, output bounds and redaction. It uses no supervisor or control-plane transport.
 
+In an agent handler, call `solti::container::run(&ctx, &engine, "check").await`
+to register removal with the attempt. A replacement waits for confirmed
+removal even when the handler exceeds its deadline. Direct `Engine` calls
+have no agent context. Use `engine.drain()` when shutting them down.
+
 ## Register before serving requests
 
 ```rust

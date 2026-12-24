@@ -1,6 +1,16 @@
 use crate::{Key, Output, OutputSink, Record, Stream};
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tenure::TaskContext;
+
+type Owner = (
+    Box<dyn FnOnce(bool) + Send + Sync>,
+    std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+);
+
+/// Agent hook shared by the SDK adapters. Each owner reports its own cleanup.
+#[doc(hidden)]
+pub type RegisterCleanup = dyn Fn() -> Owner + Send + Sync;
 
 /// One SDK execution across attempts. Process-local, independent of the
 /// supervisor's own submission ID. Never use this value for durable deduplication.
@@ -35,6 +45,7 @@ pub struct Context {
     id: ExecutionId,
     output: Output,
     revision: Option<u64>,
+    cleanup: Option<Weak<RegisterCleanup>>,
 }
 
 impl Context {
@@ -49,7 +60,27 @@ impl Context {
             task,
             output,
             revision: None,
+            cleanup: None,
         }
+    }
+
+    // Retaining a Context must neither prolong an attempt nor allow a new
+    // process to start once the agent has closed registration.
+    #[doc(hidden)]
+    pub fn with_cleanup(mut self, cleanup: Weak<RegisterCleanup>) -> Self {
+        self.cleanup = Some(cleanup);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn register_cleanup<E>(&self, closed: E) -> Result<Option<Owner>, E> {
+        self.cleanup
+            .as_ref()
+            .map(|hook| {
+                let register = hook.upgrade().ok_or(closed)?;
+                Ok(register())
+            })
+            .transpose()
     }
 
     /// Local identity shared by retries of the same execution.

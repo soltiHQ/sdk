@@ -20,21 +20,79 @@ use tokio::{
 
 use crate::{Command, Error, Local, Output, Stream, output};
 
+type Report = Box<dyn FnOnce(bool) + Send + Sync>;
+type Stop = std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+
+/// Kept by the native owner after its caller disappears. Arm only when a
+/// resource may exist, and disarm only after confirming cleanup.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Cleanup {
+    pub armed: bool,
+    notify: Option<Report>,
+    stop: Option<Stop>,
+}
+
+impl Cleanup {
+    pub fn new(owner: Option<(Report, Stop)>) -> Self {
+        let (notify, stop) = owner.unzip();
+        Self {
+            armed: false,
+            notify,
+            stop,
+        }
+    }
+
+    pub fn until_stopped(
+        &mut self,
+        caller: oneshot::Receiver<()>,
+    ) -> impl Future<Output = ()> + use<> {
+        let stop = self.stop.take();
+        async move {
+            if let Some(stop) = stop {
+                tokio::select! { _ = caller => (), () = stop => () }
+            } else {
+                let _ = caller.await;
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Cleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cleanup")
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(notify) = self.notify.take() {
+            notify(!self.armed);
+        }
+    }
+}
+
 /// Hold the leader unreaped until the last group signal. A reaped PID
 /// could already identify an unrelated process group.
 struct Group {
     child: Option<Child>,
     pgid: Pid,
     permit: Option<OwnedSemaphorePermit>,
+    // Drop after releasing the local slot.
+    cleanup: Cleanup,
 }
 
 impl Group {
     fn spawn(
         command: &Command,
         permit: Option<OwnedSemaphorePermit>,
+        mut cleanup: Cleanup,
     ) -> Result<(Self, ChildStdout, ChildStderr, Option<ChildStdin>), Error> {
         // Guard a std Child before any fallible pipe / reactor registration.
         let mut child = command.prepare().spawn().map_err(Error::Spawn)?;
+        cleanup.armed = true;
         // A group signal to -1 would target every permitted process.
         let Some(pgid) = i32::try_from(child.id())
             .ok()
@@ -42,7 +100,7 @@ impl Group {
             .and_then(Pid::from_raw)
         else {
             let _ = child.kill();
-            reap_in_background(child, permit);
+            reap_in_background(child, permit, cleanup, false);
             return Err(Error::Supervision(io::Error::other("invalid group id")));
         };
         let pipes = (child.stdout.take(), child.stderr.take());
@@ -51,6 +109,7 @@ impl Group {
             child: Some(child),
             pgid,
             permit,
+            cleanup,
         };
         let (Some(stdout), Some(stderr)) = pipes else {
             return Err(Error::Read(io::Error::other("child output pipe missing")));
@@ -129,6 +188,7 @@ impl Group {
         stop: oneshot::Receiver<()>,
         grace: Duration,
     ) -> io::Result<ExitStatus> {
+        let stop = self.cleanup.until_stopped(stop);
         let observed = tokio::select! {
             biased;
             _ = stop => {
@@ -159,9 +219,11 @@ impl Group {
             && error.raw_os_error() == Some(Errno::PERM.raw_os_error())
             && group_gone(self.pgid).await
         {
+            self.cleanup.armed = false;
             return Ok(status);
         }
         signals?;
+        self.cleanup.armed = false;
         Ok(status)
     }
 }
@@ -183,22 +245,40 @@ impl Drop for Group {
     fn drop(&mut self) {
         // Covers setup failures, owner abort and runtime teardown.
         if let Some(child) = self.child.take() {
-            let _ = self.signal(Signal::KILL);
-            reap_in_background(child, self.permit.take());
+            let killed = self.signal(Signal::KILL).is_ok();
+            reap_in_background(
+                child,
+                self.permit.take(),
+                std::mem::take(&mut self.cleanup),
+                killed,
+            );
         }
     }
 }
 
 /// Emergency path only. The runtime may already be shutting down. Keep
 /// blocking waits off the executor, including on a failed pipe registration.
-fn reap_in_background(mut child: Child, permit: Option<OwnedSemaphorePermit>) {
-    if matches!(child.try_wait(), Ok(None)) {
-        let _ = std::thread::Builder::new()
-            .name("solti-reap".into())
-            .spawn(move || {
-                let _ = child.wait();
-                drop(permit);
-            });
+fn reap_in_background(
+    mut child: Child,
+    permit: Option<OwnedSemaphorePermit>,
+    mut cleanup: Cleanup,
+    killed: bool,
+) {
+    match child.try_wait() {
+        Ok(None) => {
+            let _ = std::thread::Builder::new()
+                .name("solti-reap".into())
+                .spawn(move || {
+                    let reaped = child.wait().is_ok();
+                    drop(permit);
+                    cleanup.armed = !(killed && reaped);
+                    drop(cleanup);
+                });
+        }
+        result => {
+            drop(permit);
+            cleanup.armed = !(killed && result.is_ok());
+        }
     }
 }
 
@@ -242,13 +322,16 @@ async fn deadline(limit: Option<Duration>) {
     }
 }
 
-pub(super) async fn run(
+#[doc(hidden)]
+pub async fn run(
     command: &Command,
     executor: Option<&Local>,
     cancel: impl Future<Output = ()>,
     inspect: impl FnMut(Stream, &[u8]),
     emit: impl FnMut(Stream, &[u8]),
+    cleanup: Cleanup,
 ) -> Result<Output, Error> {
+    command.validate()?;
     let mut interrupt = pin!(async {
         tokio::select! {
             biased;
@@ -264,7 +347,7 @@ pub(super) async fn run(
     }
     let permit = executor.map(Local::admit).transpose()?;
     let events = unix::signal(SignalKind::child()).map_err(Error::Supervision)?;
-    let (group, stdout, stderr, stdin) = Group::spawn(command, permit)?;
+    let (group, stdout, stderr, stdin) = Group::spawn(command, permit, cleanup)?;
 
     // The owner survives dropping this future or a panic in a user callback.
     // Closing the channel is the stop request, even before the first poll.
@@ -356,7 +439,7 @@ mod tests {
     #[tokio::test]
     async fn abort_between_spawn_and_owner_start_kills_and_reaps() {
         let cmd = Command::new("/bin/sleep").arg("20");
-        let (group, _, _, _) = Group::spawn(&cmd, None).unwrap();
+        let (group, _, _, _) = Group::spawn(&cmd, None, Cleanup::default()).unwrap();
         let leader = group.pgid;
         drop(group);
         timeout(Duration::from_secs(3), async {
@@ -382,6 +465,7 @@ mod tests {
             child: Some(child),
             pgid: pid,
             permit: None,
+            cleanup: Cleanup::default(),
         };
         let events = unix::signal(SignalKind::child()).unwrap();
         let (tx, rx) = oneshot::channel();

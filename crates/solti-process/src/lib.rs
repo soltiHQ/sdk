@@ -32,8 +32,8 @@
 //!
 //! Use a Tokio runtime with I/O and time enabled. Keep it alive through cleanup.
 //! Prefer awaiting cancellation over dropping the future, which hands pipe
-//! draining and cleanup to the runtime. Set supervisor grace beyond
-//! process grace so a replacement can wait for cleanup.
+//! draining and cleanup to the runtime. In an agent handler, use the
+//! `solti::process` functions with the attempt context to track this cleanup.
 
 #![forbid(unsafe_code)]
 
@@ -46,6 +46,8 @@ mod output;
 pub use command::{Allowlist, Command, MAX_STDIN_BYTES};
 pub use error::Error;
 pub use executor::{Executor, Local};
+#[doc(hidden)]
+pub use group::{Cleanup, run as inspect_tracked};
 pub use output::{Output, Stream};
 
 #[cfg(doctest)]

@@ -4,7 +4,7 @@ use std::{future::pending, sync::Arc};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::{Command, Error, Output, Stream, group};
+use crate::{Cleanup, Command, Error, Output, Stream, group};
 
 /// A trusted process backend. Implement this for a mock or another local host.
 ///
@@ -22,6 +22,18 @@ pub trait Executor: Send + Sync {
         cancel: impl Future<Output = ()> + Send,
         emit: impl FnMut(Stream, &[u8]) + Send,
     ) -> impl Future<Output = Result<Output, Error>> + Send;
+
+    // Existing third-party executors own their cancellation contract.
+    #[doc(hidden)]
+    fn execute_tracked(
+        &self,
+        command: &Command,
+        cancel: impl Future<Output = ()> + Send,
+        emit: impl FnMut(Stream, &[u8]) + Send,
+        _cleanup: Cleanup,
+    ) -> impl Future<Output = Result<Output, Error>> + Send {
+        self.execute(command, cancel, emit)
+    }
 }
 
 /// Host-local process budget shared across clones and deferred cleanup.
@@ -88,8 +100,15 @@ impl Local {
         inspect: impl FnMut(Stream, &[u8]),
         emit: impl FnMut(Stream, &[u8]),
     ) -> Result<Output, Error> {
-        command.validate()?;
-        group::run(command, Some(self), cancel, inspect, emit).await
+        group::run(
+            command,
+            Some(self),
+            cancel,
+            inspect,
+            emit,
+            Cleanup::default(),
+        )
+        .await
     }
 }
 
@@ -100,6 +119,17 @@ impl Executor for Local {
         cancel: impl Future<Output = ()> + Send,
         emit: impl FnMut(Stream, &[u8]) + Send,
     ) -> Result<Output, Error> {
-        self.inspect_until(command, cancel, |_, _| {}, emit).await
+        self.execute_tracked(command, cancel, emit, Cleanup::default())
+            .await
+    }
+
+    async fn execute_tracked(
+        &self,
+        command: &Command,
+        cancel: impl Future<Output = ()> + Send,
+        emit: impl FnMut(Stream, &[u8]) + Send,
+        cleanup: Cleanup,
+    ) -> Result<Output, Error> {
+        group::run(command, Some(self), cancel, |_, _| {}, emit, cleanup).await
     }
 }

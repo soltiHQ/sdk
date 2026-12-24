@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use solti_runtime::{Context, Workload};
+use solti_runtime::{Context, RegisterCleanup, Workload};
 
 #[cfg(feature = "schema")]
 use crate::schema::Schema;
@@ -29,11 +29,12 @@ pub(super) struct Job {
     pub(super) timeout: Option<Duration>,
 }
 
-impl Workload<()> for Job {
+impl Workload<Arc<RegisterCleanup>> for Job {
     type Output = Value;
     type Error = Failure;
-    fn run(&self, ctx: Context, (): ()) -> impl Future<Output = Result<Value, Failure>> + Send {
-        (self.launch)(ctx)
+    async fn run(&self, ctx: Context, cleanup: Arc<RegisterCleanup>) -> Result<Value, Failure> {
+        // Dropping the attempt closes registration, even on timeout or panic.
+        (self.launch)(ctx.with_cleanup(Arc::downgrade(&cleanup))).await
     }
 }
 
@@ -59,7 +60,8 @@ impl fmt::Debug for RegisteredOperation<'_> {
 
 impl RegisteredOperation<'_> {
     /// Limit each attempt of this operation and version, excluding queue time.
-    /// Expiration drops the future. Give external processes a shorter deadline.
+    /// Expiration drops the future. Waiting for managed process or container
+    /// cleanup can extend the time until the agent reports the result.
     ///
     /// # Errors
     ///

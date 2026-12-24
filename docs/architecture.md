@@ -67,10 +67,20 @@ flags, shell text or secrets in a remote schema.
 An old pass may finish during replacement. The controller waits for its
 completion and compares the active revision with durable intent before
 publishing a result. Intermediate updates coalesce. A pass that sees a stop
-can still return successfully. A thrown-away future cannot guarantee that
-external side effects have stopped. For processes, budget for the inner
-deadline, TERM grace, drain and reaping before any outer hard deadline.
-See [process guidance](../crates/solti-process/README.md).
+can still return successfully.
+
+The agent tracks the owners started via `solti::process` with the built-in
+executor and `solti::container::run` with the attempt context. Each owner
+keeps its own slot through [group cleanup](../crates/solti-process/README.md)
+or [container removal](../crates/solti-container/README.md). Ending the
+handler also signals owners started with a cloned context. The controller
+can admit other IDs while waiting. The attempt timeout and stop grace
+bound handler execution. Neither bounds the time spent waiting for cleanup.
+
+If any owner cannot confirm cleanup, the agent returns `AgentError::Cleanup`
+and holds that ID until shutdown. This block is local to the agent. Verify
+external state before restarting. Direct calls to `Command` or `Engine`,
+custom executors and unrelated application tasks manage their own cleanup.
 
 The controller ticks every 30 seconds by default and rechecks idle resources,
 including failed ones. A pass may run shortly before the next tick. The handler
