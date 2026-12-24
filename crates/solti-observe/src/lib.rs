@@ -1,6 +1,8 @@
 //! Application-owned observers of one supervisor. Run [`observe`] on a
 //! subscription from `runtime.supervisor().subscribe()` or `agent.subscribe()`.
-//! Use one observer per registry or meter scope to avoid overwriting gauges.
+//! Use a separate sink per subscription. To share a Prometheus registry,
+//! call `Prometheus::observer()` once per supervisor.
+//! Use one OpenTelemetry observer per meter scope.
 //! Lag is reported explicitly. A snapshot restores the gauge, while counters
 //! and durations can only cover observed changes.
 
@@ -101,17 +103,37 @@ pub async fn observe((initial, mut events): (Snapshot, Events), sink: impl Obser
     }
 }
 
-/// Returns a fixed, low-cardinality outcome label.
-pub fn label(kind: FinishKind) -> &'static str {
+/// Fixed terminal classes in the order used by [`finish_index`].
+#[doc(hidden)]
+pub const FINISH_LABELS: [&str; 9] = [
+    "success",
+    "failed",
+    "timeout",
+    "panic",
+    "cancelled",
+    "superseded",
+    "policy_panic",
+    "interrupted",
+    "other",
+];
+
+/// Slot in the fixed outcome table shared with metrics exporters.
+#[doc(hidden)]
+pub const fn finish_index(kind: FinishKind) -> usize {
     match kind {
-        FinishKind::Completed(AttemptResult::Success) => "success",
-        FinishKind::Completed(AttemptResult::Failed) => "failed",
-        FinishKind::Completed(AttemptResult::TimedOut) => "timeout",
-        FinishKind::Completed(AttemptResult::Panicked) => "panic",
-        FinishKind::Cancelled => "cancelled",
-        FinishKind::Superseded => "superseded",
-        FinishKind::PolicyPanicked => "policy_panic",
-        FinishKind::Interrupted => "interrupted",
-        _ => "other",
+        FinishKind::Completed(AttemptResult::Success) => 0,
+        FinishKind::Completed(AttemptResult::Failed) => 1,
+        FinishKind::Completed(AttemptResult::TimedOut) => 2,
+        FinishKind::Completed(AttemptResult::Panicked) => 3,
+        FinishKind::Cancelled => 4,
+        FinishKind::Superseded => 5,
+        FinishKind::PolicyPanicked => 6,
+        FinishKind::Interrupted => 7,
+        _ => 8,
     }
+}
+
+/// Returns a fixed, low-cardinality outcome label.
+pub const fn label(kind: FinishKind) -> &'static str {
+    FINISH_LABELS[finish_index(kind)]
 }
