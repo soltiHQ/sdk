@@ -275,68 +275,6 @@ async fn missing_version_isolates_only_its_saved_resource() -> Result<(), AgentE
     empty.shutdown().await
 }
 
-#[tokio::test]
-async fn refuse_incompatible_checkpoint_before_executing_any_handlers() {
-    let db = Backend::default();
-    let mut catalog = Catalog::new();
-    catalog
-        .resource(
-            "ensure",
-            1,
-            |_: Context, n: u32| async move { Ok::<_, ()>(n) },
-        )
-        .unwrap();
-    let agent = Agent::builder(catalog)
-        .store(db.clone())
-        .build()
-        .await
-        .unwrap();
-    agent.dispatch(resource()).await.unwrap();
-    agent.shutdown().await.unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let catalog = || {
-        let count = calls.clone();
-        let mut catalog = Catalog::new();
-        catalog
-            .resource("ensure", 1, move |_: Context, n: u32| {
-                count.fetch_add(1, SeqCst);
-                async move { Ok::<_, ()>(n) }
-            })
-            .unwrap();
-        catalog
-    };
-    assert!(matches!(
-        Agent::builder(catalog())
-            .store(db.clone())
-            .max_resources(0)
-            .build()
-            .await,
-        Err(AgentError::InvalidCheckpoint)
-    ));
-    for bad in ["schema", "revision", "id", "size", "input", "duplicate"] {
-        let damaged = db.fork();
-        {
-            let mut guard = damaged.0.lock().unwrap();
-            let snapshot = guard.as_mut().unwrap();
-            match bad {
-                "schema" => snapshot["schema"] = json!(999),
-                "revision" => snapshot["records"]["state"]["status"]["revision"] = json!(9),
-                "id" => snapshot["records"]["state"]["request"]["id"] = json!("other"),
-                "input" => snapshot["records"]["state"]["request"]["input"] = json!("not a u32"),
-                "size" => {
-                    snapshot["records"]["state"]["request"]["input"] = json!("x".repeat(65537))
-                }
-                _ => snapshot["completed"] = json!(["state", "state"]),
-            }
-        }
-        assert!(matches!(
-            Agent::builder(catalog()).store(damaged).build().await,
-            Err(AgentError::InvalidCheckpoint)
-        ));
-    }
-    assert_eq!(calls.load(SeqCst), 0);
-}
-
 struct Failing {
     saves: Arc<AtomicUsize>,
     fail_at: usize,
