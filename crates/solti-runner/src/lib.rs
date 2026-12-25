@@ -21,7 +21,10 @@
 //! # Ok(()) }
 //! ```
 
-use solti_runtime::{Completion, ConfigError, Handle, Key, Runtime, SubmitError, Workload};
+pub use solti_runtime::ConcurrencyLimit;
+use solti_runtime::{
+    Completion, ConfigError, Handle, Key, Runtime, SubmitError, Supervisor, Workload,
+};
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     fmt,
@@ -49,7 +52,7 @@ pub struct Config {
     pub capacity: usize,
     /// Maximum jobs for one key.
     pub per_key: usize,
-    /// Maximum number of attempts executing concurrently.
+    /// Local attempt cap for [`Runner::new`]. Ignored by [`Runner::with_concurrency_limit`].
     pub max_concurrent_attempts: usize,
     /// Time allowed for cooperative cancellation before Tenure drops a future.
     pub grace: Duration,
@@ -297,6 +300,7 @@ impl<T, E> Reservation<T, E> {
 /// Keep it alive (or in an `Arc`) until shutdown. Drop signals outstanding work.
 pub struct Runner<I, T, E> {
     config: Config,
+    shared_limit: bool,
     runtime: Runtime,
     launch: Arc<Launch<I, T, E>>,
     registry: Arc<Registry<T, E>>,
@@ -305,10 +309,18 @@ pub struct Runner<I, T, E> {
 
 impl<I, T, E> fmt::Debug for Runner<I, T, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Runner")
-            .field("config", &self.config)
-            .field("jobs", &self.registry.lock().len)
-            .finish_non_exhaustive()
+        let jobs = self.registry.lock().len;
+        let mut debug = f.debug_struct("Runner");
+        if self.shared_limit {
+            debug
+                .field("concurrency_limit", &"shared")
+                .field("capacity", &self.config.capacity)
+                .field("per_key", &self.config.per_key)
+                .field("grace", &self.config.grace);
+        } else {
+            debug.field("config", &self.config);
+        }
+        debug.field("jobs", &jobs).finish_non_exhaustive()
     }
 }
 
@@ -327,14 +339,55 @@ impl<I: Send + 'static, T: Send + Sync + 'static, E: Send + Sync + 'static> Runn
         workload: impl Workload<I, Output = T, Error = E>,
         config: Config,
     ) -> Result<Self, Error> {
+        Self::build(workload, config, None)
+    }
+
+    /// Replaces `config.max_concurrent_attempts` with a shared attempt limit.
+    /// Each runner owns its queues, keys, event stream and shutdown.
+    /// A parent awaiting a child under the same exhausted limit can deadlock.
+    ///
+    /// ```
+    /// use solti_runner::{ConcurrencyLimit, Config, Runner};
+    /// use solti_runtime::Context;
+    ///
+    /// # #[tokio::main(flavor="current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn work(_: Context, input: u32) -> Result<u32, ()> { Ok(input) }
+    ///
+    /// let limit = ConcurrencyLimit::new(8)?;
+    /// let a = Runner::with_concurrency_limit(work, Config::default(), limit.clone())?;
+    /// let b = Runner::with_concurrency_limit(work, Config::default(), limit)?;
+    /// a.shutdown().await;
+    /// b.shutdown().await;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// Fails outside Tokio or with invalid queue bounds.
+    pub fn with_concurrency_limit(
+        workload: impl Workload<I, Output = T, Error = E>,
+        config: Config,
+        limit: ConcurrencyLimit,
+    ) -> Result<Self, Error> {
+        Self::build(workload, config, Some(limit))
+    }
+
+    fn build(
+        workload: impl Workload<I, Output = T, Error = E>,
+        config: Config,
+        limit: Option<ConcurrencyLimit>,
+    ) -> Result<Self, Error> {
         if config.capacity == 0 || config.per_key == 0 {
             return Err(Error::InvalidCapacity);
         }
-        let runtime = Runtime::with_config(
-            solti_runtime::Config::default()
-                .with_max_concurrent_attempts(config.max_concurrent_attempts)
-                .with_max_keys(config.capacity),
-        )?;
+        let bounds = solti_runtime::Config::default().with_max_keys(config.capacity);
+        let shared_limit = limit.is_some();
+        let runtime = match limit {
+            Some(limit) => Runtime::from(Supervisor::with_concurrency_limit(bounds, limit)?),
+            None => Runtime::with_config(
+                bounds.with_max_concurrent_attempts(config.max_concurrent_attempts),
+            )?,
+        };
         let workload = Arc::new(workload);
         let launch = Arc::new(move |rt: &Runtime, key: Key, input: I| {
             let workload = workload.clone();
@@ -349,6 +402,7 @@ impl<I: Send + 'static, T: Send + Sync + 'static, E: Send + Sync + 'static> Runn
         });
         Ok(Self {
             config,
+            shared_limit,
             runtime,
             launch,
             executor: tokio::runtime::Handle::try_current().map_err(|_| ConfigError::NoRuntime)?,

@@ -40,6 +40,12 @@ ticket across callers who may not see the same result or cancel the job.
 Waiting jobs hold no attempt permit. Capacities include active jobs.
 `Running` means the head of a key, which may still await a Tenure permit.
 
+`Runner::with_concurrency_limit` gives independent supervisors a
+[shared attempt limit](../crates/solti-runner/README.md#share-an-attempt-limit).
+This replaces the local attempt limit. Keys, queue bounds and shutdown
+remain local. Nested submissions can deadlock across runners sharing the
+last permit.
+
 The application can feed jobs directly from a channel, CLI, message broker
 or `Cron::tick`. It owns acknowledgement and missed-run policy. Each call to
 [`tick()`](../crates/solti-cron/README.md) selects the first UTC occurrence

@@ -25,8 +25,8 @@ use std::{sync::Arc, time::Duration};
 #[doc(hidden)]
 pub use tenure;
 pub use tenure::{
-    AttemptError, CancelResult, Completion, Config, ConfigError, Control, Handle, Key, StopReason,
-    SubmissionId, SubmitError, Supervisor, TaskError, observe, policy,
+    AttemptError, CancelResult, Completion, ConcurrencyLimit, Config, ConfigError, Control, Handle,
+    Key, StopReason, SubmissionId, SubmitError, Supervisor, TaskError, observe, policy,
 };
 
 mod context;

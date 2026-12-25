@@ -13,6 +13,27 @@ both request a stop. Tenure keeps the first accepted reason, which can be
 `Requested` or `Shutdown` even without a call to `Job::cancel`. Later stop
 requests can shorten the deadline without changing that reason.
 
+## Share an attempt limit
+
+`Runner::new` uses the runner's own `Config::max_concurrent_attempts`.
+To share eight slots across independent runners, pass clones of one limit.
+
+```rust
+use solti::runner::{ConcurrencyLimit, Config, Runner};
+
+let limit = ConcurrencyLimit::new(8)?;
+let a = Runner::with_concurrency_limit(workload_a, Config::default(), limit.clone())?;
+let b = Runner::with_concurrency_limit(workload_b, Config::default(), limit)?;
+```
+
+The shared limit replaces the local attempt limit. One runner can use all
+eight slots. Each runner keeps its own queue bounds, keys, events and
+shutdown. Stopping one runner leaves the others free to take its released
+slots. A parent waiting for a child under the same exhausted limit can
+deadlock, even when they run on different runners.
+
+See the [shared limit tests](tests/shared_limit.rs).
+
 For replacement, use `Runtime::task` directly.
 See the [independent consumer](../../examples/consumer/src/main.rs)
 and [queue tests](tests/queue.rs).
