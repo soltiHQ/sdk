@@ -2,6 +2,37 @@
 
 Run local commands from an async Rust workload on macOS or Linux. The crate depends on Tokio and has no dependency on Tenure, a task catalog or a network protocol.
 
+## Inside an Agent handler
+
+Use `solti::process::run(&ctx, &command)`, `run_with`, `inspect` or
+`inspect_with` with the built-in executor. These calls register cleanup
+with the agent. If an attempt times out, the next pass for the same ID
+waits for cleanup. Direct `command.run()` and `command.run_until(ctx.cancelled())`
+do not register it. A process can still be stopping as a new pass begins.
+
+To catch accidental direct calls, put this optional `clippy.toml` in the
+application that uses the `solti` facade with the `process` feature.
+
+```toml
+disallowed-methods = [
+    "solti::process::Command::run",
+    "solti::process::Command::run_until",
+    "solti::process::Command::stream",
+    "solti::process::Command::stream_until",
+    "solti::process::Command::inspect_until",
+    "solti::process::Local::run",
+    "solti::process::Local::inspect_until",
+    "solti::process::Executor::execute",
+]
+```
+
+Run `cargo clippy --locked --all-targets -- -D clippy::disallowed_methods`
+in the application's CI. This checks the listed methods wherever the lint is
+enabled, including standalone code. For an intentional standalone call,
+use a narrow exception such as `#[expect(clippy::disallowed_methods, reason = "startup check")]`
+on the startup function. Ordinary `cargo build` and unlisted APIs such as
+`std::process::Command` are outside this check.
+
 ## Choose who controls execution
 
 For a request from another system, authorize a name against locally constructed commands. Unknown names fail closed. The request has no field for arguments, shell text, environment variables, paths or output settings.

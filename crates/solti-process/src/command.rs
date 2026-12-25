@@ -297,6 +297,9 @@ impl Command {
 
     /// Executes a fresh process, preserving nonzero status for inspection.
     ///
+    /// In an Agent handler, use `solti::process::run(&ctx, &command)` to
+    /// register cleanup with the agent if the attempt times out.
+    ///
     /// # Errors
     /// Returns configuration, spawn, supervision, deadline or pipe failures.
     pub async fn run(&self) -> Result<Output, Error> {
@@ -304,6 +307,7 @@ impl Command {
     }
 
     /// Executes until completion or a caller-provided cancellation signal.
+    /// Passing `ctx.cancelled()` alone does not register cleanup with the agent.
     ///
     /// # Errors
     /// As [`Self::run`], plus [`Error::Cancelled`] on cancellation.
