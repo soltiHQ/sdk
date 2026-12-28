@@ -7,7 +7,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-use crate::{Delivery, Readiness, Registration, Reply, Report, Transport};
+use crate::{Delivery, Readiness, Registration, Reply, Report, Transport, valid_delivery_id};
 
 /// Settings for a single agent's pull loop.
 ///
@@ -107,7 +107,7 @@ impl Drop for RunGuard {
 enum Exchange {
     Pulled(Delivery),
     Idle,
-    Reported,
+    Progress,
 }
 
 impl<T: Transport> Session<T> {
@@ -198,12 +198,14 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    /// Runs a standalone agent to shutdown. A normal stop tries to flush
+    /// Runs a standalone agent to shutdown. Invalid delivery IDs and exchange
+    /// errors selected by [`Transport::retry_while_serving`] use the same backoff and
+    /// retry limit as transient failures. A normal stop tries to flush
     /// the last receipt while the agent drains. A fatal session error still
-    /// triggers agent shutdown. A clean, registered stop also retries an
-    /// outstanding heartbeat once and publishes one offline heartbeat after
-    /// drain. Each send has its own deadline. Prefer [`Self::run_until`] for shared agents
-    /// or when retaining the session across reconnects.
+    /// triggers agent shutdown. After a clean, registered stop, all remaining
+    /// heartbeats including the final offline notification share one
+    /// [deadline](Config::timeout). Prefer [`Self::run_until`] for shared
+    /// agents or when retaining the session across reconnects.
     ///
     /// # Errors
     ///
@@ -213,23 +215,33 @@ impl<T: Transport> Session<T> {
         mut self,
         stop: impl Future<Output = ()>,
     ) -> Result<(), SessionError<T::Error>> {
-        let result = self.run_until(stop).await;
+        let result = self.drive(stop, true).await;
+        let stopped = result.is_ok();
         let agent = self.agent.clone();
         let (shutdown, report) = tokio::join!(agent.shutdown(), async {
             result?;
             self.flush().await
         });
         shutdown.map_err(|e| SessionError::Agent(e.code()))?;
-        report?;
-        if let Some(registration) = &self.registration
-            && registration.started()
+        if stopped
+            && self
+                .registration
+                .as_ref()
+                .is_some_and(Registration::started)
         {
-            if registration.has_pending() {
-                self.heartbeat(false).await?;
-            }
-            self.heartbeat(true).await?;
+            // The report and the last heartbeat have independent acknowledgements.
+            // Preserve a report error even if the telemetry upload also fails.
+            let telemetry = timeout(self.config.timeout, async {
+                while self.heartbeat(true).await? != Readiness::Offline {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_or(Err(SessionError::Timeout));
+            return report.and(telemetry);
         }
-        Ok(())
+        report
     }
 
     /// Serves until `stop` resolves. Retries transient failures and timeouts
@@ -250,6 +262,24 @@ impl<T: Transport> Session<T> {
     pub async fn run_until(
         &mut self,
         stop: impl Future<Output = ()>,
+    ) -> Result<(), SessionError<T::Error>> {
+        self.drive(stop, false).await
+    }
+
+    fn retryable(&self, error: &SessionError<T::Error>, standalone: bool) -> bool {
+        match error {
+            SessionError::Transport(e) if standalone => self.transport.retry_while_serving(e),
+            SessionError::Transport(e) => self.transport.retryable(e),
+            SessionError::Timeout => true,
+            SessionError::InvalidDeliveryId => standalone,
+            SessionError::Agent(_) | SessionError::RegistrationUnsupported => false,
+        }
+    }
+
+    async fn drive(
+        &mut self,
+        stop: impl Future<Output = ()>,
+        standalone: bool,
     ) -> Result<(), SessionError<T::Error>> {
         let agent = self.agent.clone();
         let _guard = RunGuard(self.readiness.clone());
@@ -288,7 +318,7 @@ impl<T: Transport> Session<T> {
                             self.dispatch(delivery).await?;
                             continue;
                         }
-                        Exchange::Reported => {
+                        Exchange::Progress => {
                             // Custom in-memory transports may never yield.
                             tokio::task::yield_now().await;
                             continue;
@@ -297,14 +327,7 @@ impl<T: Transport> Session<T> {
                     }
                 }
                 Err(error) => {
-                    let retryable = match &error {
-                        SessionError::Transport(e) => self.transport.retryable(e),
-                        SessionError::Timeout => true,
-                        SessionError::InvalidDeliveryId
-                        | SessionError::Agent(_)
-                        | SessionError::RegistrationUnsupported => false,
-                    };
-                    if !retryable || retries_left == Some(0) {
+                    if !self.retryable(&error, standalone) || retries_left == Some(0) {
                         return Err(error);
                     }
                     self.transition(Readiness::Backoff);
@@ -316,10 +339,20 @@ impl<T: Transport> Session<T> {
                 }
             };
 
+            // Use the retry pause for one optional heartbeat. It cannot
+            // shorten the backoff, reset its budget or delay the report.
+            // Registration retains the batch if the timer interrupts it.
+            let send_heartbeat = self.pending.is_some() && self.registration.is_some();
             tokio::select! {
                 biased;
                 result = &mut shutdown => return result,
                 () = sleep(delay) => {}
+                Err(error) = async {
+                    match self.heartbeat(false).await {
+                        Err(e) if !self.retryable(&e, standalone) => Err(e),
+                        _ => Ok(()),
+                    }
+                }, if send_heartbeat => return Err(error),
             }
         }
     }
@@ -328,7 +361,16 @@ impl<T: Transport> Session<T> {
         let Some(registration) = &mut self.registration else {
             return Ok(Readiness::Ready);
         };
-        let payload = registration.prepare(&self.agent, offline);
+        let readiness = if offline {
+            Readiness::Offline
+        } else if self.pending.is_some() {
+            Readiness::Backoff
+        } else if self.agent.is_ready() {
+            Readiness::Ready
+        } else {
+            Readiness::Busy
+        };
+        let payload = registration.prepare(&self.agent, readiness);
         let send = self.transport.heartbeat(payload, self.agent.capabilities());
         if !timeout(self.config.timeout, send)
             .await
@@ -343,21 +385,36 @@ impl<T: Transport> Session<T> {
     async fn exchange(&mut self) -> Result<Exchange, SessionError<T::Error>> {
         if self.pending.is_some() {
             self.flush().await?;
-            return Ok(Exchange::Reported);
+            return Ok(Exchange::Progress);
         }
         if self.registration.is_some() {
             let readiness = self.heartbeat(false).await?;
             self.transition(readiness);
-            if readiness == Readiness::Busy || !self.agent.is_ready() {
+            if readiness != Readiness::Ready || !self.agent.is_ready() {
                 return Ok(Exchange::Idle);
             }
         }
         let pull = self.transport.pull(self.agent.capabilities());
-        let delivery = timeout(self.config.timeout, pull)
+        match timeout(self.config.timeout, pull)
             .await
             .map_err(|_| SessionError::Timeout)?
-            .map_err(SessionError::Transport)?;
-        Ok(delivery.map_or(Exchange::Idle, Exchange::Pulled))
+        {
+            Ok(None) => Ok(Exchange::Idle),
+            Ok(Some(delivery)) if valid_delivery_id(&delivery.delivery_id) => {
+                Ok(Exchange::Pulled(delivery))
+            }
+            Ok(Some(_)) => Err(SessionError::InvalidDeliveryId),
+            Err(error) => {
+                let Some(report) = self.transport.rejection(&error) else {
+                    return Err(SessionError::Transport(error));
+                };
+                if !valid_delivery_id(&report.delivery_id) {
+                    return Err(SessionError::InvalidDeliveryId);
+                }
+                self.pending = Some(report);
+                Ok(Exchange::Progress)
+            }
+        }
     }
 
     async fn dispatch(&mut self, delivery: Delivery) -> Result<(), SessionError<T::Error>> {
@@ -365,11 +422,6 @@ impl<T: Transport> Session<T> {
             delivery_id,
             request,
         } = delivery;
-        if !(1..=128).contains(&delivery_id.len())
-            || !delivery_id.bytes().all(|byte| byte.is_ascii_graphic())
-        {
-            return Err(SessionError::InvalidDeliveryId);
-        }
         let reply = match self.agent.dispatch(request).await {
             Ok(status) => Reply::Status(status),
             Err(error @ (AgentError::Storage(_) | AgentError::Runtime | AgentError::Closed)) => {

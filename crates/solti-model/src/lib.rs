@@ -49,7 +49,7 @@ pub struct Capability {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    /// Execute a command once per retained ID.
+    /// Execute a command at most once per retained ID.
     Run {
         /// Deduplication key.
         id: String,
@@ -280,7 +280,7 @@ pub enum Failure {
     Encoding,
     /// Output exceeded the agent limit.
     OutputLimit,
-    /// The attempt exceeded its hard deadline.
+    /// The attempt timed out. Managed cleanup may extend the wait for this result.
     Timeout,
     /// Handler panicked.
     Panicked,
@@ -288,7 +288,44 @@ pub enum Failure {
     Runtime,
 }
 
-/// A receipt or a point-in-time result. Debug formatting omits output.
+/// Public, application-defined identifier for an application failure.
+/// Accepts 1 to 64 ASCII lowercase letters, digits or underscores.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ApplicationCode(String);
+
+impl ApplicationCode {
+    /// The code selected by the handler.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ApplicationCode {
+    type Error = ModelError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+
+impl TryFrom<&str> for ApplicationCode {
+    type Error = ModelError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        if (1..=64).contains(&value.len())
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err(ModelError::InvalidName)
+        }
+    }
+}
+
+/// A receipt or a point-in-time result. Debug formatting omits output and application codes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
@@ -313,6 +350,9 @@ pub struct Status {
     /// Sanitized failure reason on error.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub failure: Option<Failure>,
+    /// Optional public code on a failed application attempt.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub application_code: Option<ApplicationCode>,
 }
 
 // A successful unit result is JSON null, distinct from a missing output.
@@ -351,6 +391,7 @@ impl Status {
             stop_requested: false,
             output: None,
             failure: None,
+            application_code: None,
         }
     }
 }

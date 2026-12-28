@@ -9,7 +9,7 @@ Local alpha `0.1.0-alpha.1`. This branch starts a new API line. Existing
 
 ## Start locally
 
-Cargo downloads [Tenure 0.0.4](https://crates.io/crates/tenure/0.0.4) from
+Cargo downloads [Tenure 0.0.5](https://crates.io/crates/tenure/0.0.5) from
 crates.io. The SDK workspace has publication disabled. The optional Unix
 adapters target macOS and Linux.
 
@@ -53,7 +53,28 @@ idempotent convergence. The [agent example](crates/solti/examples/agent.rs)
 demonstrates both modes and repairs simulated drift without a control plane.
 The [error reporting example](crates/solti/examples/agent_errors.rs) uses
 `ctx.emit()` and `tracing` to log a simulated disk error to stderr. The JSON
-receipt on stdout contains only the failure class `application` as the reason.
+receipt on stdout includes `"failure":"application"` and the public
+`"application_code":"disk_full"`. The diagnostic stays local.
+
+## Agent guarantees
+
+- **Admission and result.** A receipt can still say `running`. Use
+  [`dispatch_and_wait`](crates/solti-agent/README.md#admission-and-results)
+  to wait for completion and managed cleanup. A command ID prevents another
+  execution only while the agent retains the record. Use an application key
+  to deduplicate external effects across crashes and eviction.
+- **Concurrency.** An attempt holds one slot through registered process and
+  container cleanup. Its timeout starts after acquiring the slot. Cleanup
+  can outlast the timeout or stop grace. Check `is_saturated()` for occupied
+  slots and `is_ready()` for local admission.
+- **Delivery.** The [standalone HTTPS worker](crates/solti-podium/README.md#reliability-and-limits)
+  retries network and protocol failures by default while accepted work runs.
+  A pending report blocks further pulls, including remote cancellation.
+  A failed state save closes admission.
+- **Output.** [Live logs](crates/solti-observe/README.md#live-output) use
+  bounded queues and can be lost. Read command results through the agent.
+  Configure a [persistent store](crates/solti-agent/README.md#recovery)
+  for recovery after restart.
 
 ## Choose an entry point
 

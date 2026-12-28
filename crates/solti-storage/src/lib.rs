@@ -55,7 +55,7 @@ fn private_file(path: &Path, flags: OFlags) -> io::Result<File> {
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "expected a private regular file",
+            "expected a regular state file owned by the effective user with one link and no group or other permissions",
         ));
     }
     Ok(file)
@@ -95,7 +95,7 @@ impl Directory {
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "expected a trusted state directory",
+                "expected a state directory owned by the effective user without group or other write permission",
             ));
         }
         let lock = private_file(&path.join("state.lock"), OFlags::RDWR | OFlags::CREATE)?;

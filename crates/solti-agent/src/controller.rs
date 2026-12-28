@@ -9,12 +9,14 @@ use std::sync::{Arc, OnceLock};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use serde_json::Value;
 use solti_runtime::{
-    AttemptError, CancelResult, Completion, Control, RegisterCleanup, Runtime, TaskError,
+    AttemptError, CancelResult, Completion, Context, Control, RegisterCleanup, Runtime, TaskError,
+    Workload,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::catalog::Job;
+use crate::error::JobError;
 use crate::store::Record;
 use crate::{Access, Receipt};
 use crate::{
@@ -50,27 +52,53 @@ async fn storage_operation<T>(
     }
 }
 
+struct Attempt {
+    slots: Arc<Semaphore>,
+    owners: watch::Sender<bool>,
+}
+
+impl Workload<Attempt> for Job {
+    type Output = Value;
+    type Error = JobError;
+
+    async fn run(&self, ctx: Context, attempt: Attempt) -> Result<Value, JobError> {
+        // Tenure releases its permit when a handler is dropped. A previous
+        // attempt may still own an agent slot while its adapters clean up.
+        let Some(Ok(permit)) = ctx.run_until_cancelled(attempt.slots.acquire_owned()).await else {
+            return Err(JobError::Cancelled);
+        };
+        if ctx.is_cancelled() {
+            return Err(JobError::Cancelled);
+        }
+        let cleanup = cleanup_scope(permit, attempt.owners);
+        self.execute(ctx.with_cleanup(Arc::downgrade(&cleanup)))
+            .await
+    }
+}
+
 // Dropping the handler closes the stop channel, including for an adapter
 // running in another task with a cloned Context. The owner holds the reverse
 // channel until its slot is released. Failure survives later successful drops.
-fn cleanup_scope() -> (Arc<RegisterCleanup>, watch::Receiver<bool>) {
-    let (tx, owners) = watch::channel(true);
+fn cleanup_scope(
+    permit: OwnedSemaphorePermit,
+    owners: watch::Sender<bool>,
+) -> Arc<RegisterCleanup> {
+    let slot = Arc::new((permit, owners));
     let stop = OnceLock::new();
-    let register: Arc<RegisterCleanup> = Arc::new(move || {
-        let tx = tx.clone();
+    Arc::new(move || {
+        let slot = slot.clone();
         let mut stopped = stop.get_or_init(|| watch::Sender::new(())).subscribe();
         (
             Box::new(move |confirmed| {
                 if !confirmed {
-                    tx.send_replace(false);
+                    slot.1.send_replace(false);
                 }
             }),
             Box::pin(async move {
                 let _ = stopped.changed().await;
             }),
         )
-    });
-    (register, owners)
+    })
 }
 
 struct Active {
@@ -80,7 +108,7 @@ struct Active {
     superseded: Option<watch::Sender<Option<Reply>>>,
 }
 
-type Finished = (Completion<Value, Failure>, bool);
+type Finished = (Completion<Value, JobError>, bool);
 type Pending = Pin<Box<dyn Future<Output = Finished> + Send + Sync>>;
 
 pub(super) struct Controller<S> {
@@ -88,6 +116,7 @@ pub(super) struct Controller<S> {
     access: Access,
     waiters: BTreeMap<String, watch::Sender<Option<Reply>>>,
     limits: Limits,
+    slots: Arc<Semaphore>,
     runtime: Runtime,
     store: S,
     state: Checkpoint,
@@ -101,6 +130,7 @@ impl<S: Store> Controller<S> {
     pub(super) async fn restore(
         catalog: Catalog,
         limits: Limits,
+        slots: Arc<Semaphore>,
         runtime: Runtime,
         store: S,
         access: Access,
@@ -129,6 +159,7 @@ impl<S: Store> Controller<S> {
             access,
             waiters: BTreeMap::new(),
             limits,
+            slots,
             runtime,
             store,
             state,
@@ -436,14 +467,15 @@ impl<S: Store> Controller<S> {
     }
 
     fn launch(&mut self, id: String, job: Job) -> Exit {
-        let (cleanup, mut owners) = cleanup_scope();
-        let handle = match job.timeout {
-            Some(limit) => self
-                .runtime
-                .submit_with_timeout(id.clone(), job, cleanup, limit),
-            None => self.runtime.submit(id.clone(), job, cleanup),
-        }
-        .map_err(|_| AgentError::Runtime)?;
+        let (tx, mut owners) = watch::channel(true);
+        let attempt = Attempt {
+            slots: self.slots.clone(),
+            owners: tx,
+        };
+        let handle = self
+            .runtime
+            .submit(id.clone(), job, attempt)
+            .map_err(|_| AgentError::Runtime)?;
         // New revisions and restored resources already start in Running.
         // A periodic check keeps this revision's last completed observation.
         let revision = self
@@ -524,6 +556,7 @@ impl<S: Store> Controller<S> {
         let status = &mut record.status;
         status.output = None;
         status.failure = None;
+        status.application_code = None;
         status.stop_requested = done.stop_reason.is_some();
         status.phase = match done.result {
             Ok(value) => {
@@ -536,29 +569,32 @@ impl<S: Store> Controller<S> {
             }
             Err(TaskError::Cancelled { .. }) => Phase::Cancelled,
             Err(TaskError::Interrupted) => Phase::Interrupted,
-            Err(error) => {
-                status.failure = Some(classify(error));
-                Phase::Failed
-            }
+            Err(error) => failed(status, error),
         };
         Ok(command)
     }
 }
 
-fn classify(error: TaskError<Failure>) -> Failure {
-    match error {
+fn failed(status: &mut Status, error: TaskError<JobError>) -> Phase {
+    let reason = match error {
         TaskError::Failed {
             error: AttemptError::Task { error, .. },
             ..
         } => error,
         TaskError::Failed {
-            error: AttemptError::Timeout { .. },
-            ..
-        } => Failure::Timeout,
-        TaskError::Failed {
             error: AttemptError::Panicked { .. },
             ..
-        } => Failure::Panicked,
-        _ => Failure::Runtime,
-    }
+        } => Failure::Panicked.into(),
+        _ => Failure::Runtime.into(),
+    };
+    status.failure = Some(match reason {
+        JobError::Failure(failure) => failure,
+        JobError::Code(code) => {
+            status.application_code = Some(code);
+            Failure::Application
+        }
+        JobError::Cancelled if status.stop_requested => return Phase::Cancelled,
+        JobError::Cancelled => Failure::Application,
+    });
+    Phase::Failed
 }

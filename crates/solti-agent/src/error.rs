@@ -1,6 +1,63 @@
 use std::sync::Arc;
 use thiserror::Error;
 
+/// Optional handler return error for a public reason or an acknowledged stop.
+/// Return this exact type, directly or inside a `Box<dyn Error + Send + Sync>`.
+/// Other domain errors stay opaque to the agent.
+#[derive(Debug, Clone, Copy, Error)]
+pub enum HandlerError {
+    /// A requested stop ended the operation. Without a stop request this
+    /// is an ordinary application failure.
+    #[error("handler cancelled")]
+    Cancelled,
+    /// Explicitly publish a static, non-sensitive application code.
+    /// Invalid codes are omitted. See [`crate::ApplicationCode`].
+    #[error("application failure")]
+    Code(&'static str),
+}
+
+#[derive(Debug)]
+pub(super) enum JobError {
+    Failure(crate::Failure),
+    Cancelled,
+    Code(crate::ApplicationCode),
+}
+
+impl From<crate::Failure> for JobError {
+    fn from(reason: crate::Failure) -> Self {
+        Self::Failure(reason)
+    }
+}
+
+impl JobError {
+    // Match only explicit types at the existing type-erasure boundary.
+    // Never format an arbitrary application error or inspect its source chain.
+    pub(super) fn handler<E: 'static>(error: E) -> Self {
+        fn typed<T: std::error::Error + 'static>(error: &dyn std::any::Any) -> Option<&T> {
+            error.downcast_ref().or_else(|| {
+                error
+                    .downcast_ref::<Box<dyn std::error::Error + Send + Sync>>()?
+                    .downcast_ref()
+            })
+        }
+        #[cfg(feature = "process")]
+        if matches!(typed(&error), Some(solti_process::Error::Cancelled)) {
+            return Self::Cancelled;
+        }
+        #[cfg(feature = "container")]
+        if matches!(typed(&error), Some(solti_container::Error::Cancelled)) {
+            return Self::Cancelled;
+        }
+        match typed(&error) {
+            Some(HandlerError::Cancelled) => Self::Cancelled,
+            Some(HandlerError::Code(code)) => crate::ApplicationCode::try_from(*code)
+                .map(Self::Code)
+                .unwrap_or(Self::Failure(crate::Failure::Application)),
+            None => Self::Failure(crate::Failure::Application),
+        }
+    }
+}
+
 /// Controller, registration or admission error.
 #[derive(Clone, Debug, Error)]
 #[non_exhaustive]

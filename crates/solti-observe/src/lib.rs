@@ -84,7 +84,9 @@ pub async fn observe((initial, mut events): (Snapshot, Events), sink: impl Obser
                     // A stop request can republish the same decision.
                     let previous =
                         active.insert(status.id, matches!(status.phase, Phase::Deciding { .. }));
-                    if let Phase::Deciding { elapsed, result } = status.phase
+                    if let Phase::Deciding {
+                        elapsed, result, ..
+                    } = status.phase
                         && previous != Some(true)
                     {
                         sink.record(Sample::Attempt { elapsed, result });

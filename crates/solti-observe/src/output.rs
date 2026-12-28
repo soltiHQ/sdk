@@ -131,7 +131,7 @@ impl fmt::Debug for OutputFeed {
 
 impl OutputFeed {
     /// Wait for a sanitized message. Returns `None` after [`Self::discard`]
-    /// or once all senders are gone and the buffer is empty.
+    /// or once the channel is closed and drained.
     pub async fn recv(&mut self) -> Option<OutputRecord> {
         self.rx.as_mut()?.recv().await
     }
@@ -158,15 +158,21 @@ impl OutputFeed {
         self.dropped.fetch_add(count as u64, Ordering::Relaxed);
     }
 
+    /// Reject new writes while allowing the receiver to drain the channel.
+    /// Returns the remaining number of buffered records and outstanding
+    /// reservations. A writer that already holds a slot may still publish.
+    pub fn close(&mut self) -> usize {
+        let Some(rx) = &mut self.rx else { return 0 };
+        rx.close();
+        rx.max_capacity() - rx.capacity()
+    }
+
     /// Permanently stop delivery. Like dropping the feed, this counts buffered
     /// records and outstanding reservations as lost exactly once.
     pub fn discard(&mut self) {
-        if let Some(mut rx) = self.rx.take() {
-            rx.close();
-            // No new reservations can succeed. Each writer commits its slot
-            // to one record, even if publication finishes after close.
-            self.record_loss(rx.max_capacity() - rx.capacity());
-        }
+        let remaining = self.close();
+        self.record_loss(remaining);
+        self.rx = None;
     }
 }
 
@@ -213,6 +219,27 @@ pub fn output(
 mod tests {
     use super::*;
     use solti_runtime::test_util::TestContext;
+
+    #[tokio::test]
+    async fn closing_rejects_new_writes_but_keeps_buffered_and_reserved_records() {
+        let (sink, mut feed) = output(3, |_| Some("line".into())).unwrap();
+        let ctx = TestContext::new("job")
+            .next_attempt()
+            .with_output(sink.clone());
+        ctx.emit("buffered");
+        let permit = sink.tx.try_reserve().unwrap();
+        assert_eq!(feed.close(), 2);
+        ctx.emit("too late");
+        assert_eq!(sink.dropped(), 1);
+        let record = feed.try_recv().unwrap();
+        assert_eq!(feed.close(), 1);
+        permit.send(record);
+        assert!(feed.recv().await.is_some());
+        assert!(feed.recv().await.is_none());
+        assert_eq!(feed.close(), 0);
+        drop(feed);
+        assert_eq!(sink.dropped(), 1);
+    }
 
     #[tokio::test]
     async fn close_counts_buffered_and_reserved_slots_once() {

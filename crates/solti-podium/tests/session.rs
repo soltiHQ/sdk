@@ -34,6 +34,7 @@ struct Fake {
     fail_pulls: usize,
     lose: usize,
     hang: bool,
+    hang_second_heartbeat: bool,
     idle: bool,
 }
 
@@ -70,6 +71,9 @@ impl Transport for Fake {
 
     async fn heartbeat(&mut self, data: &Heartbeat, _: &[Capability]) -> Result<bool, LinkError> {
         self.heartbeats.push(data.clone());
+        if self.hang_second_heartbeat && self.heartbeats.len() == 2 {
+            return pending().await;
+        }
         Ok(true)
     }
 
@@ -370,5 +374,57 @@ async fn standalone_session_drains_on_stop_and_transport_failure() {
             .await,
         Err(SessionError::Transport(LinkError::Closed))
     ));
+    assert!(agent.snapshot().closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_during_report_backoff_preserves_budget_and_receipt() {
+    let (agent, calls) = setup().await;
+    let mut fake = Fake::one();
+    fake.lose = 3;
+    fake.hang_second_heartbeat = true;
+    let config = Config {
+        max_retries: Some(2),
+        ..Config::default()
+    };
+    let mut session = Session::with_config(agent.clone(), fake, config)
+        .unwrap()
+        .register(Registration::new(AgentId::new("worker").unwrap()));
+    let start = Instant::now();
+    assert!(matches!(
+        session.run_until(pending()).await,
+        Err(SessionError::Transport(LinkError::Transient))
+    ));
+    assert!((375..=760).contains(&start.elapsed().as_millis()));
+    let pending_report = session.pending().unwrap().clone();
+    let fake = session.transport_mut();
+    assert_eq!(fake.pulls, 1);
+    assert_eq!(fake.heartbeats.len(), 3);
+    assert_eq!(fake.heartbeats[1].sequence, 2);
+    assert_eq!(fake.heartbeats[1].readiness, Readiness::Backoff);
+    assert_eq!(fake.heartbeats[2], fake.heartbeats[1]);
+    assert_eq!(fake.attempts, vec![pending_report; 3]);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn standalone_invalid_ids_respect_retry_limit_before_shutdown() {
+    let (agent, calls) = setup().await;
+    let mut fake = Fake::one();
+    fake.deliveries[0].delivery_id.clear();
+    fake.deliveries.push_back(fake.deliveries[0].clone());
+    let config = Config {
+        max_retries: Some(1),
+        ..Config::default()
+    };
+    let session = Session::with_config(agent.clone(), fake, config).unwrap();
+    let start = Instant::now();
+    assert!(matches!(
+        session.serve_until(pending()).await,
+        Err(SessionError::InvalidDeliveryId)
+    ));
+    assert!(start.elapsed() >= Duration::from_millis(125));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
     assert!(agent.snapshot().closed);
 }

@@ -4,12 +4,12 @@ use std::{fmt, io, num::NonZeroUsize, time::Duration};
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, Response, StatusCode, Url};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use solti_agent::Capability;
 use solti_tls::ClientTls;
 use thiserror::Error;
 
-use crate::{Delivery, Heartbeat, Report, Transport};
+use crate::{Delivery, Heartbeat, Reply, Report, Transport, valid_delivery_id};
 
 /// HTTPS transport failures. Diagnostics omit URLs, credentials and payloads.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub enum HttpError {
     /// Failed to configure the trust store or HTTP client.
     #[error("cannot initialize HTTPS client")]
     Configuration,
-    /// Request or response body exceeded the configured limit.
+    /// Serialized request or response exceeded the configured limit.
     #[error("Podium message too large")]
     TooLarge,
     /// JSON request could not be encoded.
@@ -32,6 +32,9 @@ pub enum HttpError {
     /// Unexpected content type or malformed payload.
     #[error("invalid Podium JSON response")]
     Decode,
+    /// The delivery can be identified but its request cannot be processed.
+    #[error("invalid Podium request")]
+    InvalidRequest(Box<Report>),
     /// Transport interrupted before completing the message.
     #[error("Podium connection failed")]
     Connection,
@@ -192,7 +195,30 @@ impl Http {
         while let Some(chunk) = response.chunk().await.map_err(|_| HttpError::Connection)? {
             io::Write::write_all(&mut body, &chunk).map_err(|_| HttpError::TooLarge)?;
         }
-        serde_json::from_slice(&body.data).map_err(|_| HttpError::Decode)
+        let json = std::str::from_utf8(&body.data).map_err(|_| HttpError::Decode)?;
+        if !json.trim_start().starts_with('{') {
+            return Err(HttpError::Decode);
+        }
+        serde_json::from_str(json).map_err(|_| {
+            // Re-read the entire envelope. A map would silently keep the
+            // last of two delivery IDs. A derived struct rejects duplicates.
+            #[derive(Deserialize)]
+            struct Envelope {
+                delivery_id: String,
+                // Parse even unknown requests as JSON, including their strings.
+                #[serde(default, rename = "request")]
+                _request: serde_json::Value,
+            }
+            match serde_json::from_str::<Envelope>(json) {
+                Ok(envelope) if valid_delivery_id(&envelope.delivery_id) => {
+                    HttpError::InvalidRequest(Box::new(Report {
+                        delivery_id: envelope.delivery_id,
+                        reply: Reply::Rejected("invalid_request".into()),
+                    }))
+                }
+                _ => HttpError::Decode,
+            }
+        })
     }
 }
 
@@ -216,7 +242,7 @@ impl Transport for Http {
     async fn report(&mut self, report: &Report) -> Result<(), HttpError> {
         let response = self.post(&self.report, report).await?;
         match response.status() {
-            StatusCode::NO_CONTENT => Ok(()),
+            StatusCode::NO_CONTENT | StatusCode::GONE => Ok(()),
             status => Err(HttpError::Status(status.as_u16())),
         }
     }
@@ -245,6 +271,20 @@ impl Transport for Http {
             StatusCode::NO_CONTENT => Ok(true),
             status => Err(HttpError::Status(status.as_u16())),
         }
+    }
+
+    fn rejection(&self, error: &HttpError) -> Option<Report> {
+        match error {
+            HttpError::InvalidRequest(report) => Some(report.as_ref().clone()),
+            _ => None,
+        }
+    }
+
+    fn retry_while_serving(&self, error: &HttpError) -> bool {
+        matches!(
+            error,
+            HttpError::Connection | HttpError::Status(_) | HttpError::Decode | HttpError::TooLarge
+        )
     }
 
     fn retryable(&self, error: &HttpError) -> bool {

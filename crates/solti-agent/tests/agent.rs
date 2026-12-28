@@ -7,7 +7,9 @@ use std::sync::{
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use solti_agent::{Agent, AgentError, Catalog, Failure, Kind, Phase, Request, Status};
+use solti_agent::{
+    Agent, AgentError, Catalog, Failure, HandlerError, Kind, Phase, Request, Status,
+};
 use solti_runtime::{Context, Record};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{advance, timeout};
@@ -507,7 +509,13 @@ async fn failed_convergence_retries_at_next_pass_only() {
     catalog
         .resource("ensure", 1, move |_: Context, _: ()| {
             let n = counter.fetch_add(1, SeqCst);
-            async move { if n == 0 { Err(()) } else { Ok(()) } }
+            async move {
+                if n == 0 {
+                    Err(HandlerError::Code("offline"))
+                } else {
+                    Ok(())
+                }
+            }
         })
         .unwrap();
     let agent = Agent::builder(catalog)
@@ -519,6 +527,10 @@ async fn failed_convergence_retries_at_next_pass_only() {
     let failure = until(&agent, "quota", Phase::Failed).await;
     assert_eq!(failure.failure, Some(Failure::Application));
     assert_eq!(
+        failure.application_code.as_ref().unwrap().as_str(),
+        "offline"
+    );
+    assert_eq!(
         agent.dispatch(apply(1, Value::Null)).await.unwrap(),
         failure
     );
@@ -526,6 +538,7 @@ async fn failed_convergence_retries_at_next_pass_only() {
     advance(SECOND).await;
     let recovered = until(&agent, "quota", Phase::Ready).await;
     assert!(recovered.failure.is_none());
+    assert!(recovered.application_code.is_none());
     assert_eq!(attempts.load(SeqCst), 2);
     agent.shutdown().await.unwrap();
 }
@@ -552,4 +565,47 @@ async fn bound_payload_depth_before_dispatch_and_before_recording_results() {
         Some(Failure::OutputLimit)
     );
     agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_does_not_hide_an_unrelated_error() -> Result<(), AgentError> {
+    let mut catalog = Catalog::new();
+    let ready = Arc::new(Notify::new());
+    let signal = ready.clone();
+    catalog.command("sum", 1, move |ctx: Context, mode: String| {
+        let signal = signal.clone();
+        async move {
+            if mode == "stop" || mode == "error" {
+                signal.notify_one();
+                ctx.cancelled().await;
+            }
+            Err::<(), _>(match mode.as_str() {
+                "error" => HandlerError::Code("disk_full"),
+                "bad" => HandlerError::Code("private details"),
+                _ => HandlerError::Cancelled,
+            })
+        }
+    })?;
+    let agent = Agent::builder(catalog).build().await?;
+    for mode in ["stop", "error", "spurious", "bad"] {
+        agent.dispatch(run(mode, json!(mode))).await?;
+        if mode == "stop" || mode == "error" {
+            timeout(SECOND, ready.notified()).await.unwrap();
+            agent.dispatch(Request::cancel(mode).unwrap()).await?;
+        }
+        let done = agent.wait_for(mode).await?;
+        assert_eq!(done.stop_requested, matches!(mode, "stop" | "error"));
+        if mode == "stop" {
+            assert_eq!(done.phase, Phase::Cancelled);
+            assert_eq!(done.failure, None);
+        } else {
+            assert_eq!(done.phase, Phase::Failed);
+            assert_eq!(done.failure, Some(Failure::Application));
+        }
+        assert_eq!(
+            done.application_code.as_ref().map(|c| c.as_str()),
+            (mode == "error").then_some("disk_full")
+        );
+    }
+    agent.shutdown().await
 }

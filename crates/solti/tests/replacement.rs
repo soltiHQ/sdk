@@ -213,3 +213,35 @@ async fn finishing_a_handler_stops_all_owners_but_does_not_wait_for_context_clon
     ));
     agent.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn direct_process_cancellation_is_not_an_application_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut catalog = Catalog::new();
+    catalog.command("wait", 1, |ctx: Context, (): ()| async move {
+        let command = Command::new("/bin/sh")
+            .args(["-c", "echo ready; exec /bin/sleep 10"])
+            .grace(Duration::from_millis(50));
+        process::run(&ctx, &command).await?.check()
+    })?;
+    let (tx, mut ready) = mpsc::channel(1);
+    let agent = Agent::builder(catalog)
+        .output(move |record: Record<'_>| {
+            if record.bytes == b"ready" {
+                let _ = tx.try_send(());
+            }
+        })
+        .build()
+        .await?;
+    agent.dispatch(Request::run("job", "wait", 1, ())?).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(3), ready.recv()).await?,
+        Some(())
+    );
+    let done = agent.dispatch_and_wait(Request::cancel("job")?).await?;
+    agent.shutdown().await?;
+    assert!(done.stop_requested);
+    assert_eq!(done.phase, Phase::Cancelled);
+    assert!(done.failure.is_none());
+    Ok(())
+}

@@ -42,6 +42,10 @@ pub struct Delivery {
     pub request: Request,
 }
 
+fn valid_delivery_id(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 impl fmt::Debug for Delivery {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Delivery").finish_non_exhaustive()
@@ -105,7 +109,8 @@ pub trait Transport: Send {
         capabilities: &[Capability],
     ) -> impl Future<Output = Result<Option<Delivery>, Self::Error>> + Send;
 
-    /// Returns success once the server acknowledges the report.
+    /// Returns success once the server accepts the report or explicitly
+    /// retires the delivery and requests no further reports for it.
     fn report(&mut self, report: &Report) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Acknowledge a registration heartbeat and its optional telemetry batch.
@@ -117,6 +122,18 @@ pub trait Transport: Send {
         _capabilities: &[Capability],
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
         async { Ok(false) }
+    }
+
+    /// A complete delivery with an unambiguous ID but an invalid request
+    /// can be rejected without dispatch. Only consulted on a pull error.
+    fn rejection(&self, _error: &Self::Error) -> Option<Report> {
+        None
+    }
+
+    /// Retry policy for [`Session::serve_until`]. An unhandled failure
+    /// terminates the standalone agent, including independent work.
+    fn retry_while_serving(&self, error: &Self::Error) -> bool {
+        self.retryable(error)
     }
 
     /// Allows retries for transient failures. Defaults to fail closed.

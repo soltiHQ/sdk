@@ -772,3 +772,39 @@ async fn store_save_panics_close_and_drain_without_flushing_unconfirmed_state() 
         assert_eq!(saves.load(SeqCst), 2);
     }
 }
+
+#[tokio::test]
+async fn only_a_public_application_code_survives_recovery() -> Result<(), AgentError> {
+    let store = Backend::default();
+    let mut catalog = Catalog::new();
+    catalog.command("write", 1, |_: Context, (): ()| async {
+        Err::<(), _>(solti_agent::HandlerError::Code("disk_full"))
+    })?;
+    let agent = Agent::builder(catalog).store(store.clone()).build().await?;
+    let failed = agent.dispatch_and_wait(command()).await?;
+    agent.shutdown().await?;
+    assert_eq!(
+        failed.application_code.as_ref().unwrap().as_str(),
+        "disk_full"
+    );
+    assert!(!format!("{failed:?}").contains("disk_full"));
+    let restored = Agent::builder(Catalog::new())
+        .store(store.clone())
+        .build()
+        .await?;
+    assert_eq!(restored.dispatch(command()).await?, failed);
+    restored.shutdown().await?;
+
+    for code in ["", "private details", "x-y", &"x".repeat(65)] {
+        let mut value = serde_json::to_value(&failed).unwrap();
+        value["application_code"] = json!(code);
+        assert!(serde_json::from_value::<Status>(value).is_err());
+    }
+    store.0.lock().unwrap().as_mut().unwrap()["records"]["run"]["status"]["failure"] =
+        json!("timeout");
+    assert!(matches!(
+        Agent::builder(Catalog::new()).store(store).build().await,
+        Err(AgentError::InvalidCheckpoint)
+    ));
+    Ok(())
+}

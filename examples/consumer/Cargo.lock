@@ -380,6 +380,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solti-model",
+ "solti-process",
  "solti-runtime",
  "thiserror",
  "tokio",
@@ -509,9 +510,9 @@ dependencies = [
 
 [[package]]
 name = "tenure"
-version = "0.0.4"
+version = "0.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0dc3a780dfd0c664a95d578d5c89ed0944f06c32e13f90eb25497a41a22e244"
+checksum = "b7fa7a3fc8e226fe91c1822afb96c03546a54027adcd0759709f039f34a1c340"
 dependencies = [
  "fastrand",
  "thiserror",

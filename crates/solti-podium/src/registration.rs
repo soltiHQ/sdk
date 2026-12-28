@@ -16,7 +16,7 @@ pub enum Readiness {
     Connecting,
     /// Last exchange succeeded and local admission was open.
     Ready,
-    /// Local admission was temporarily unavailable.
+    /// Local admission was unavailable, including during the final output drain.
     Busy,
     /// An exchange failed and is scheduled for retry.
     Backoff,
@@ -31,7 +31,7 @@ pub struct Heartbeat {
     pub session: String,
     /// One-based sequence within the session.
     pub sequence: u64,
-    /// Admission at sampling time, or `offline` during final disconnect.
+    /// Admission at sampling time, or `offline` on the last heartbeat.
     pub readiness: Readiness,
     /// Local submissions at sampling time, including those waiting for a slot.
     pub active: usize,
@@ -73,16 +73,16 @@ impl Registration {
         self
     }
 
-    pub(super) fn prepare(&mut self, agent: &Agent, offline: bool) -> &Heartbeat {
+    pub(super) fn prepare(&mut self, agent: &Agent, mut readiness: Readiness) -> &Heartbeat {
+        let closing = readiness == Readiness::Offline;
+        // Close before replaying a pending packet, without changing its contents.
+        let remaining = if closing {
+            self.output.as_mut().map_or(0, OutputFeed::close)
+        } else {
+            0
+        };
         self.pending.get_or_insert_with(|| {
             self.sequence = self.sequence.saturating_add(1);
-            let readiness = if offline {
-                Readiness::Offline
-            } else if agent.is_ready() {
-                Readiness::Ready
-            } else {
-                Readiness::Busy
-            };
             let mut records = Vec::new();
             let mut dropped = 0;
             if let Some(feed) = &mut self.output {
@@ -90,7 +90,10 @@ impl Registration {
                     let Some(record) = feed.try_recv() else { break };
                     records.push(record);
                 }
-                if offline {
+                if remaining > BATCH && records.len() == BATCH {
+                    readiness = Readiness::Busy;
+                } else if closing {
+                    // Count any unpublished FIFO head and its tail without waiting.
                     feed.discard();
                 }
                 dropped = feed.dropped();
@@ -115,10 +118,6 @@ impl Registration {
 
     pub(super) fn started(&self) -> bool {
         self.sequence > 0
-    }
-
-    pub(super) fn has_pending(&self) -> bool {
-        self.pending.is_some()
     }
 }
 

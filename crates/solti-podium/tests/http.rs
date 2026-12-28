@@ -4,9 +4,9 @@
 use std::{future::pending, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
-use solti_agent::{Agent, Catalog, Request};
+use solti_agent::{Agent, Catalog, Phase, Request};
 use solti_podium::{
-    AgentId, Http, HttpError, Registration, Session, SessionError, Transport,
+    AgentId, Config, Http, HttpError, Readiness, Registration, Session, SessionError, Transport,
     tls::{ClientTls, Identity},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -162,6 +162,9 @@ async fn rejects_redirects_invalid_payloads_and_oversize_even_when_chunked() {
         response("204 No Content", ""),
         "HTTP/1.1 302 Found\r\nLocation: /other\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".into(),
         response("200 OK", "malformed"),
+        response("200 OK", r#"{"delivery_id":"x","request":{"key":"\q"}}"#),
+        response("200 OK", r#"{"delivery_id":"x","request":{"key":"\uD800"}}"#),
+        response("200 OK", r#"["x",{"type":"status","id":"job"}]"#),
         response("200 OK", &"x".repeat(65)),
         format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{}\r\n21\r\n{}\r\n0\r\n\r\n", "x".repeat(32), "x".repeat(33)),
     ]).await;
@@ -169,10 +172,12 @@ async fn rejects_redirects_invalid_payloads_and_oversize_even_when_chunked() {
     assert!(!format!("{http:?}").contains(TOKEN));
     assert_eq!(http.pull(&[]).await.unwrap(), None);
     assert_eq!(http.pull(&[]).await, Err(HttpError::Status(302)));
-    assert_eq!(http.pull(&[]).await, Err(HttpError::Decode));
+    for _ in 0..4 {
+        assert_eq!(http.pull(&[]).await, Err(HttpError::Decode));
+    }
     assert_eq!(http.pull(&[]).await, Err(HttpError::TooLarge));
     assert_eq!(http.pull(&[]).await, Err(HttpError::TooLarge));
-    assert_eq!(server.await.unwrap().len(), 5);
+    assert_eq!(server.await.unwrap().len(), 8);
 
     // Oversize requests are rejected locally before a socket is opened.
     http = http.max_bytes(NonZeroUsize::new(1).unwrap());
@@ -253,4 +258,169 @@ async fn mutual_tls_registers_identity_and_reports_status() {
     assert_eq!(posts[3].body["session"], posts[0].body["session"]);
     assert_eq!(posts[3].body["sequence"], 2);
     agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_request_uses_the_same_report_slot_until_explicitly_retired() {
+    let (http, server) = peer(vec![
+        response(
+            "200 OK",
+            r#"{"delivery_id":"private","request":{"type":"unknown"}}"#,
+        ),
+        response("404 Not Found", ""),
+        response("409 Conflict", ""),
+        response("410 Gone", ""),
+        response("410 Gone", ""),
+    ])
+    .await;
+    let agent = Agent::builder(Catalog::new()).build().await.unwrap();
+    let mut session = Session::new(agent.clone(), http);
+    for status in [404, 409, 410] {
+        let result = timeout(Duration::from_secs(5), session.run_until(pending()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Err(SessionError::Transport(HttpError::Status(s))) if s == status)
+        );
+        assert_eq!(session.pending().is_some(), status != 410);
+        assert!(!format!("{session:?}").contains("private"));
+    }
+    let posts = server.await.unwrap();
+    for post in &posts[1..4] {
+        assert_eq!(post.path, "/agents/v1alpha/report");
+        assert_eq!(
+            post.body,
+            json!({"delivery_id":"private","reply":{"rejected":"invalid_request"}})
+        );
+    }
+    assert_eq!(posts[4].path, "/agents/v1alpha/pull");
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn standalone_agent_keeps_running_through_protocol_errors() {
+    let (http, server) = peer(vec![
+        response("200 OK", r#"{"delivery_id":"broken","request":"#),
+        response(
+            "200 OK",
+            r#"{"delivery_id":"a","delivery_id":"b","request":null}"#,
+        ),
+        response(
+            "200 OK",
+            r#"{"delivery_id":"bad id","request":{"type":"cancel","id":"job"}}"#,
+        ),
+        response("401 Unauthorized", ""),
+        response("403 Forbidden", ""),
+        response(
+            "200 OK",
+            r#"{"delivery_id":"extra","request":{"type":"cancel","id":"job","future":1}}"#,
+        ),
+        response("404 Not Found", ""),
+        response("409 Conflict", ""),
+        response("410 Gone", ""),
+        response(
+            "200 OK",
+            r#"{"delivery_id":"check","request":{"type":"status","id":"job"}}"#,
+        ),
+        response("204 No Content", ""),
+        response("204 No Content", ""),
+    ])
+    .await;
+    let mut catalog = Catalog::new();
+    catalog
+        .command("work", 1, |_, (): ()| pending::<Result<(), ()>>())
+        .unwrap();
+    let agent = Agent::builder(catalog)
+        .grace(Duration::ZERO)
+        .build()
+        .await
+        .unwrap();
+    agent
+        .dispatch(Request::run("job", "work", 1, ()).unwrap())
+        .await
+        .unwrap();
+    let config = Config {
+        initial_backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_millis(10),
+        ..Config::default()
+    };
+    let session = Session::with_config(agent.clone(), http, config).unwrap();
+    let stop = async {
+        let posts = server.await.unwrap();
+        assert!(posts[..6].iter().all(|p| p.path == "/agents/v1alpha/pull"));
+        for post in &posts[6..9] {
+            assert_eq!(post.path, "/agents/v1alpha/report");
+            assert_eq!(
+                post.body,
+                json!({"delivery_id":"extra","reply":{"rejected":"invalid_request"}})
+            );
+        }
+        assert_eq!(posts[9].path, "/agents/v1alpha/pull");
+        assert_eq!(posts[10].body["delivery_id"], "check");
+        assert_eq!(posts[10].body["reply"]["status"]["phase"], "running");
+        assert_eq!(agent.status("job").await.unwrap().phase, Phase::Running);
+    };
+    timeout(Duration::from_secs(10), session.serve_until(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(agent.snapshot().closed);
+}
+
+#[tokio::test]
+async fn a_rejection_larger_than_the_delivery_keeps_the_agent_alive() {
+    let bad = json!({"delivery_id": "a".repeat(64), "request": {}}).to_string();
+    let (http, server) = peer(vec![response("200 OK", &bad)]).await;
+    let agent = Agent::builder(Catalog::new()).build().await.unwrap();
+    let session = Session::new(
+        agent.clone(),
+        http.max_bytes(NonZeroUsize::new(96).unwrap()),
+    );
+    let mut state = session.readiness();
+    let stop = async {
+        state.wait_for(|r| *r == Readiness::Backoff).await.unwrap();
+        assert!(agent.is_ready());
+        assert_eq!(server.await.unwrap().len(), 1);
+    };
+    // The final flush still reports the incompatible wire budget.
+    assert!(matches!(
+        timeout(Duration::from_secs(5), session.serve_until(stop))
+            .await
+            .unwrap(),
+        Err(SessionError::Transport(HttpError::TooLarge))
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_flush_does_not_skip_the_final_heartbeat() {
+    let (http, server) = peer(vec![
+        response("204 No Content", ""),
+        response(
+            "200 OK",
+            r#"{"delivery_id":"d","request":{"type":"status","id":"x"}}"#,
+        ),
+        response("404 Not Found", ""),
+        response("409 Conflict", ""),
+        response("204 No Content", ""),
+    ])
+    .await;
+    let agent = Agent::builder(Catalog::new()).build().await.unwrap();
+    let session =
+        Session::new(agent, http).register(Registration::new(AgentId::new("worker").unwrap()));
+    let mut state = session.readiness();
+    let stop = async {
+        state.wait_for(|r| *r == Readiness::Backoff).await.unwrap();
+    };
+    assert!(matches!(
+        timeout(Duration::from_secs(5), session.serve_until(stop))
+            .await
+            .unwrap(),
+        Err(SessionError::Transport(HttpError::Status(409)))
+    ));
+    let posts = timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(posts[2].body, posts[3].body);
+    assert_eq!(posts[4].body["readiness"], "offline");
 }

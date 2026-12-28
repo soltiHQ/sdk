@@ -7,20 +7,16 @@ for the HTTPS client.
 
 ## Connect an agent
 
-Pass an existing agent and a stop future. The application retains the agent
-handle and chooses when to call `agent.shutdown().await`.
+Create the session with `Session::new(agent.clone(), http)`. Keep both handles
+in the application and choose when to call `agent.shutdown().await`.
 
 ```rust,no_run
-use solti_agent::Agent;
 use solti_podium::{Http, Session};
 
 async fn serve(
-    agent: Agent,
-    token: &str,
+    session: &mut Session<Http>,
     stop: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let http = Http::new("https://podium.example/agents", token)?;
-    let mut session = Session::new(agent, http);
     session.run_until(stop).await?;
     session.flush().await?;
     Ok(())
@@ -41,9 +37,13 @@ the agent and authorizes each operation. The host enforces its catalog and
 validates inputs independently.
 
 1. POST `{base}/v1alpha/pull` advertises the current capabilities.
-2. HTTP 204 means idle. HTTP 200 returns one JSON delivery.
+2. HTTP 204 means idle. HTTP 200 returns one delivery with
+   `Content-Type: application/json`.
 3. The agent dispatches the request and captures a snapshot or rejection.
 4. POST `{base}/v1alpha/report` sends that receipt. HTTP 204 acknowledges it.
+   HTTP 410 on this endpoint explicitly retires the delivery. It permits the
+   client to forget the receipt without implying that the job succeeded.
+   Reserve this status for that decision, including at any proxy.
 5. A new pull can start. To observe completion the server sends a `status`
    request with its own delivery ID.
 
@@ -66,12 +66,18 @@ Sample report
 ```
 
 A rejected delivery has a reply such as `{"rejected":"invalid_input"}`.
-Application errors remain local. Successful output is sent as JSON. Use
+An unrecognized request in a readable envelope with a valid delivery ID
+receives `invalid_request` without dispatch. The client sends no report if
+the response exceeds `Http::max_bytes`, the JSON cannot be decoded, the ID
+is missing or invalid, or the envelope repeats `delivery_id` or `request`.
+After decoding, the agent enforces its own input limit and can reject a
+request with `payload_limit`.
+Successful output and explicit `application_code` values are public. Use
 secret references and redact any sensitive output in the workload itself.
 
 | Request type | Fields besides `type` | Meaning |
 | --- | --- | --- |
-| `run` | `id`, `operation`, `version`, `input` | One command per retained ID |
+| `run` | `id`, `operation`, `version`, `input` | At most one execution per retained ID |
 | `apply` | The same fields plus `revision` | Maintain desired state |
 | `remove` | `id`, `revision` | Stop managing a resource, preserving external state |
 | `cancel` | `id` | Request a command stop |
@@ -89,22 +95,32 @@ A logical command ID or resource revision must stay bound to one payload.
   handle duplicate reports idempotently by agent and delivery ID. A session
   stores one unacknowledged report in memory. This bounds buffering and blocks
   further pulls, including cancellation, while a report is outstanding.
+  HTTP 404 and 409 keep that report pending. The server must acknowledge or
+  retire the delivery to resume pulls. A separate heartbeat can be sent
+  during a retry delay with `backoff` readiness. It cannot release the slot.
 - Agent dispatch continues after the receipt. A lost acknowledgement retries
   the exact report. Restart loses the session slot. After recovery a redelivered
   request may return a newer snapshot. Command deduplication lasts only while
   the agent retains the record. For irreversible effects, implement durable
   application-level idempotency and resolve interrupted commands explicitly.
 - By default, each network attempt has a 30-second deadline. The session
-  retries timeouts and transient errors indefinitely with exponential backoff
-  and jitter. The delay is capped at 30 seconds. HTTPS connection failures
-  and HTTP 408, 429 and 5xx are retryable. Idle polls wait one second.
+  uses exponential backoff with jitter capped at 30 seconds. Both loops
+  retry timeouts, connection failures and HTTP 408, 429 and 5xx. Idle polls
+  wait one second. The reusable `run_until` returns other HTTP errors to its
+  owner, keeping the agent alive and any pending report in the session.
+- Standalone `serve_until` also backs off on malformed deliveries, size
+  errors and other unexpected HTTP statuses including 401 and 403.
+  Accepted work continues. Monitor `readiness()` for sustained `backoff`.
+  A bad credential or insufficient wire budget can prevent progress
+  indefinitely. Custom transports choose this policy via `retry_while_serving`
+  and can supply rejections for invalid deliveries via `rejection`.
 - Set `Config::max_retries` via `Session::with_config` to limit retries per
   exchange. `None` is unlimited, `Some(5)` allows five retries after the first
   attempt and `Some(0)` disables retries. A successful exchange resets the
-  budget. Exhaustion, permanent errors, invalid protocol input, agent exit,
-  storage failure or runtime failure stop the session.
+  budget. Exhaustion, non-retryable transport errors, unsupported registration
+  or agent exit stop the session. Standalone exit also shuts down the agent.
 - Signal shutdown through `run_until`. This interrupts network waits and
-  backoff. It lets an in-progress local dispatch finish, so storage backends
+  backoff. It lets an in-progress local dispatch finish. Storage backends
   need their own operation deadlines. `flush` makes one final bounded attempt.
 - HTTPS uses platform roots by default. `Http::with_ca` replaces them with
   one DER trust anchor. Redirects, proxies and transparent decompression are
@@ -162,8 +178,8 @@ heartbeats. This protocol does not promise a fixed heartbeat interval.
   Query job state independently using `status`. During a periodic recheck
   this returns the last completed result for the same resource revision.
 - `active` counts local submissions, including those waiting for a slot.
-  `saturated` reports whether running attempts fill the configured limit
-  in the same snapshot. A ready, saturated agent keeps pulling deliveries,
+  `saturated` samples the agent limit separately, including managed cleanup
+  that can outlive a submission. A ready, saturated agent keeps pulling deliveries,
   including `status` and `cancel`. New work can queue until a slot opens.
   Older heartbeats without `saturated` decode with a default of `false`.
 - Output forwarding is disabled until explicitly connected. The synchronous
@@ -177,7 +193,16 @@ heartbeats. This protocol does not promise a fixed heartbeat interval.
   Each heartbeat carries a cumulative counter and at most eight records
   beyond the bounded queue. Retries replay the identical pending heartbeat.
   Queues and receipts live in memory. Persist audit data separately.
-- `serve_until` closes the agent on exit. After a clean stop it retries a
-  pending heartbeat once and sends one offline heartbeat. Any excess queue
-  entries count as losses. Each send has a separate deadline. The shared
-  `run_until` loop keeps the session reusable and sends no offline heartbeat.
+- On normal stop, `serve_until` tries one report flush alongside agent
+  shutdown. If shutdown succeeds and registration has prepared at least
+  one heartbeat, the session closes the telemetry queue and retries any
+  pending heartbeat, even if the report flush failed. That retry and the
+  remaining batches share one additional `Config::timeout`. New intermediate
+  batches use `busy`. The last uses `offline`. An upload error or the shared
+  deadline can prevent delivery of `offline`. Shutdown errors take precedence
+  over report errors, then telemetry errors. Shared `run_until` leaves the
+  session reusable and sends no offline heartbeat.
+- An unpublished record at the head of the queue can cause the remaining
+  tail to be discarded during shutdown. Dropping the registration counts
+  unread and unacknowledged records as local losses. The server may have
+  received a batch whose acknowledgement was lost.

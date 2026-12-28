@@ -13,6 +13,8 @@ workspace = true
 
 [dependencies]
 solti-model.workspace = true
+solti-process = { workspace = true, optional = true }
+solti-container = { workspace = true, optional = true }
 schemars = { version = "1.2", optional = true }
 jsonschema = { version = "0.49", default-features = false, optional = true }
 solti-runtime.workspace = true
@@ -27,4 +29,6 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []
+process = ["dep:solti-process"]
+container = ["dep:solti-container"]
 schema = ["dep:schemars", "dep:jsonschema"]

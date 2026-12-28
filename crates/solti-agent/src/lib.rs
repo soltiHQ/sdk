@@ -1,7 +1,7 @@
 //! Typed operations behind a bounded, transport-independent agent.
 //!
 //! [Register](Catalog) local workloads with an operation name and version.
-//! A [command](Request::Run) runs once per retained ID. A
+//! A [command](Request::Run) runs at most once per retained ID. A
 //! [resource](Request::Apply) runs again periodically and on revision changes.
 //! Resource workloads should compare, apply and verify on every invocation.
 //! Use the runtime directly for typed results and application errors.
@@ -61,10 +61,10 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use access::Access;
 pub use access::Authorizer;
 pub use catalog::{Catalog, RegisteredOperation};
-pub use error::AgentError;
+pub use error::{AgentError, HandlerError};
 pub use solti_model::{
-    AgentId, Capability, CommandId, Failure, Kind, ModelError, Operation, Phase, Request,
-    ResourceId, Revision, Status, Version,
+    AgentId, ApplicationCode, Capability, CommandId, Failure, Kind, ModelError, Operation, Phase,
+    Request, ResourceId, Revision, Status, Version,
 };
 pub use store::{Checkpoint, Memory, Store, StoreError};
 
@@ -91,7 +91,7 @@ pub struct Agent {
     exit: watch::Receiver<Option<Exit>>,
     capabilities: Arc<[Capability]>,
     runtime: Runtime,
-    max_concurrent_attempts: usize,
+    slots: Arc<Semaphore>,
     payload_limit: usize,
 }
 
@@ -122,26 +122,19 @@ impl Agent {
         !*self.stop.borrow() && !self.requests.is_closed() && self.requests.capacity() > 0
     }
 
-    /// Whether running attempts fill the [configured limit](AgentBuilder::max_concurrent_attempts).
+    /// Whether all [attempt slots](AgentBuilder::max_concurrent_attempts) are occupied.
     ///
-    /// Takes a fresh [snapshot](Self::snapshot) and counts running attempts
-    /// across commands and resources. Queued work does not count. This measures
-    /// load only. A saturated agent can still be [ready](Self::is_ready) to
-    /// accept requests, including status queries and cancellations.
+    /// Includes managed cleanup after a handler exits. Queued work does not count.
+    /// A saturated agent can still be [ready](Self::is_ready) to accept requests,
+    /// including status queries and cancellations.
     pub fn is_saturated(&self) -> bool {
-        let (_, saturated) = self.submission_load();
-        saturated
+        self.slots.available_permits() == 0
     }
 
-    /// Sample (active submissions, saturation) together for Podium heartbeats.
+    /// Sample runtime submissions and agent saturation for Podium heartbeats.
     #[doc(hidden)]
     pub fn submission_load(&self) -> (usize, bool) {
-        let submissions = self.snapshot().submissions;
-        let running = submissions
-            .iter()
-            .filter(|s| s.phase == observe::Phase::Running)
-            .count();
-        (submissions.len(), running >= self.max_concurrent_attempts)
+        (self.snapshot().submissions.len(), self.is_saturated())
     }
 
     /// Registered operations in stable name and version order.
@@ -149,12 +142,16 @@ impl Agent {
         &self.capabilities
     }
 
-    /// A snapshot of active submissions and a cursor immediately after it.
+    /// A runtime [snapshot](Self::snapshot) and a cursor immediately after it.
+    /// Runtime durations include waiting for cleanup slots. An operation timeout
+    /// appears as a failed task here and [`Failure::Timeout`] in the agent status.
     pub fn subscribe(&self) -> (observe::Snapshot, observe::Events) {
         self.runtime.supervisor().subscribe()
     }
 
-    /// Snapshot of active submissions. Idle resources have no submission.
+    /// Snapshot of runtime submissions. A running submission may still be
+    /// waiting for an agent slot. Managed cleanup can outlive its submission.
+    /// Use [`is_saturated`](Self::is_saturated) to check the agent limit.
     pub fn snapshot(&self) -> observe::Snapshot {
         self.runtime.supervisor().snapshot()
     }
@@ -209,7 +206,8 @@ impl Agent {
     ///
     /// The agent waits for process and container cleanup registered through
     /// the attempt context. This can take longer than the attempt timeout or
-    /// cancellation grace. Other IDs continue independently.
+    /// cancellation grace. Other IDs can start if another attempt slot is free.
+    /// The agent saves a command's terminal status before returning it to waiters.
     ///
     /// # Errors
     /// Propagates [dispatch](Self::dispatch) errors and returns
@@ -377,6 +375,8 @@ impl<S: Store> AgentBuilder<S> {
     }
 
     /// Bounds simultaneous attempts across both kinds (default 32).
+    /// An attempt holds its slot until the handler and all registered process
+    /// and container owners finish, even after timeout or cancellation.
     pub fn max_concurrent_attempts(mut self, count: usize) -> Self {
         self.limits.attempts = count;
         self
@@ -466,13 +466,14 @@ impl<S: Store> AgentBuilder<S> {
             stop,
             exit,
             runtime: runtime.clone(),
-            max_concurrent_attempts: limits.attempts,
+            slots: Arc::new(Semaphore::new(limits.attempts)),
             payload_limit: limits.payload,
             capabilities: self.catalog.capabilities().into(),
         };
         let controller = controller::Controller::restore(
             self.catalog,
             self.limits,
+            agent.slots.clone(),
             runtime,
             self.store,
             self.access,

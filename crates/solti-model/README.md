@@ -30,3 +30,9 @@ this validation automatically, then enforces payload limits and host policy.
 Use `status.decode_output::<T>()?` to deserialize a result by reference.
 A pending result gives `None`. A successful unit result gives `Some(())`.
 An incompatible type returns `ModelError::Decoding`.
+
+A failed application operation can include a public `application_code`.
+Its absence leaves the generic `failure` classification intact. When creating
+a status in Rust, use `Status::new`. Older readers using `deny_unknown_fields`
+can reject messages and checkpoints containing the new field. Upgrade those
+readers before publishing codes.

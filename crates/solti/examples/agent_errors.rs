@@ -1,8 +1,8 @@
-//! Log an explicit diagnostic locally and keep the agent receipt generic.
+//! Log a diagnostic locally and publish only a stable code in the receipt.
 
 use solti::{
     Agent, Catalog, Context,
-    agent::{Failure, Request},
+    agent::{Failure, HandlerError, Request},
     logging::Logger,
     runtime::{Record, Stream},
 };
@@ -16,12 +16,13 @@ fn write_backup() -> io::Result<()> {
     ))
 }
 
-async fn backup(ctx: Context, (): ()) -> io::Result<()> {
-    write_backup().inspect_err(|error| {
-        ctx.emit(match error.kind() {
-            io::ErrorKind::StorageFull => "disk full on /var",
-            _ => "backup failed",
-        });
+async fn backup(ctx: Context, (): ()) -> Result<(), HandlerError> {
+    write_backup().map_err(|error| match error.kind() {
+        io::ErrorKind::StorageFull => {
+            ctx.emit("disk full on /var");
+            HandlerError::Code("disk_full")
+        }
+        _ => HandlerError::Code("backup_failed"),
     })
 }
 
@@ -51,6 +52,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     agent.shutdown().await?;
     let status = result?;
     assert_eq!(status.failure, Some(Failure::Application));
+    assert_eq!(
+        status.application_code.as_ref().unwrap().as_str(),
+        "disk_full"
+    );
     println!("{}", serde_json::to_string(&status)?);
     Ok(())
 }

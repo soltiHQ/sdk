@@ -52,6 +52,14 @@ Use separate directories for different backends. To migrate offline, stop
 the agent, load the source checkpoint, save it through the new backend and
 verify recovery before handing over the workload.
 
+Use a private subdirectory such as mode `0700` with files at `0600`.
+State files must be regular, owned by the effective user, have exactly one
+link and grant no group or other permissions. Check the mounted directory
+after a restart. A Kubernetes volume policy that reapplies `fsGroup` may
+change a directory to `2770` and files to `0660`. Both are refused. Arrange
+ownership at deployment time and verify it across remounts. The SDK leaves
+existing permissions unchanged.
+
 FileStore reserves `.solti-state.json.tmp` for writes. After acquiring the
 lock, it removes an interrupted write at that path and reads only `state.json`
 for recovery. An unsafe staging file prevents opening the store. Older random

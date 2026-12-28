@@ -85,8 +85,16 @@ executor and `solti::container::run` with the attempt context. Each owner
 keeps its own slot through [group cleanup](../crates/solti-process/README.md)
 or [container removal](../crates/solti-container/README.md). Ending the
 handler also signals owners started with a cloned context. The controller
-can admit other IDs while waiting. The attempt timeout and stop grace
-bound handler execution. Neither bounds the time spent waiting for cleanup.
+can admit other IDs while waiting. Each attempt occupies one agent slot
+until the last registered owner completes cleanup. The agent uses a separate
+semaphore because Tenure can release its permit when the handler future ends,
+while an adapter is still cleaning up. A queued handler starts its timer
+only after acquiring the agent slot. A blocking handler can overrun a
+cooperative timeout. Neither the timeout nor stop grace bounds cleanup.
+
+For Docker, removal requires a verified container ID. An
+[unconfirmed create](../crates/solti-container/README.md#failed-creation)
+can leave an unstarted container on the daemon. The SDK never starts it.
 
 If any owner cannot confirm cleanup, the agent returns `AgentError::Cleanup`
 and holds that ID until shutdown. This block is local to the agent. Verify
@@ -107,8 +115,10 @@ external process memory and filesystem effects require application limits.
 The controller serializes [Store](../crates/solti-agent/src/store.rs) calls.
 Each load and save has its own [cooperative timeout](../crates/solti-agent/README.md#storage-timeout)
 of 30 seconds by default. The controller waits during each call. A timeout is
-a storage failure and a pending write can still commit. A failed load rejects startup.
-A failed save closes admission and triggers shutdown. An incomplete command
+a storage failure and a pending write can still commit. A failed load rejects
+startup. A failed save closes admission and triggers shutdown. The controller
+saves the terminal command status before notifying waiters. For resources it
+restores the goal and revision and checks the state again. An incomplete command
 recovers as `Interrupted`. The application must determine whether an external
 side effect occurred before retrying. The oldest completed command can be
 evicted to admit a new one. Redelivery after eviction may execute again.
@@ -130,7 +140,8 @@ deadlines. This alpha provides no distributed coordination.
 Output sinks execute synchronously. Keep them fast, scrub payloads before
 calling them and use bounded queues with an explicit overflow policy for
 async delivery. `Output::tee` forwards the same record to two destinations.
-`observe::output` moves explicitly sanitized messages to a bounded channel.
+[`observe::output`](../crates/solti-observe/README.md#live-output) moves
+explicitly sanitized messages to a bounded channel.
 Oversized records, a failed sanitizer, overflow and disconnect increment the
 loss counter. Custom synchronous hooks run inside the attempt, so they must
 avoid panics and blocking. Test recorders are unbounded and intended for
@@ -146,7 +157,9 @@ installs no global exporter, subscriber or HTTP listener by default.
 
 A Podium session exchanges capability lists, requests and receipts. It keeps
 one pending report in memory. `run_until` leaves shutdown with the caller.
-`serve_until` drains a standalone agent and attempts a final flush on normal
-stop. Registration is opt-in. Only an explicitly attached output feed sends
-sanitized events. See the [protocol
+`serve_until` retries HTTP exchange failures with backoff by default.
+Until the server acknowledges or retires a pending report, new pulls wait,
+including remote cancellation. On a stop signal the session drains a
+standalone agent and tries a final flush. Registration is opt-in. Only an
+explicitly attached output feed sends sanitized events. See the [protocol
 proposal](../crates/solti-podium/README.md) for sequencing and failure handling.

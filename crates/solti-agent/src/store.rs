@@ -119,6 +119,8 @@ impl State {
                 || status.output.is_some()
                     != matches!(status.phase, Phase::Succeeded | Phase::Ready)
                 || status.failure.is_some() != (status.phase == Phase::Failed)
+                || (status.application_code.is_some()
+                    && status.failure != Some(crate::Failure::Application))
                 || status
                     .output
                     .as_ref()

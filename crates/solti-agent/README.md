@@ -36,17 +36,22 @@ agent.shutdown().await?;
   result across command eviction. Repeating the same `Apply` waits for any
   current pass. A superseding revision returns `Stale` to existing waiters.
   Dropping the future detaches the observer. Cancel or remove explicitly.
-- Commands run once per retained ID. At the limit an incoming command can
-  evict the oldest completed command. Active commands retain their slots.
+- A command can be cancelled before it starts. Its handler runs at most
+  once per retained ID. At the command limit a new ID can evict the oldest
+  completed command. Active commands retain their records.
 - Set `attempt_timeout` on a command or resource registration to limit each
   attempt of that version. Waiting for a permit takes no time from the limit.
   Without a limit, attempts can run indefinitely. A zero duration rejects
   the registration. Expiry drops the future and reports `Failure::Timeout`.
+  The timer is cooperative. A blocking handler can overrun the limit.
   With `solti::process::run(&ctx, &command)` or
   `solti::container::run(&ctx, &engine, "check")`, the agent waits for
   cleanup before reporting the result, starting another pass on that ID
   or finishing shutdown. This can extend the wait beyond the attempt
-  timeout or stop grace. Other IDs can still run.
+  timeout or stop grace. An attempt holds one agent slot through all its
+  registered cleanup. Other IDs can start if another slot is available.
+  One handler may start several children. Use `process::Local` or a shared
+  `container::Engine` for a separate limit on external owners.
 - Unconfirmed cleanup returns `AgentError::Cleanup` for the affected ID
   and at shutdown. The ID stays blocked in this agent. Check external
   state before restarting. Recovery can run the saved target again.
@@ -54,19 +59,41 @@ agent.shutdown().await?;
   Revisions replace older targets after cleanup. An identical revision is
   idempotent. `Remove` stops management and retains a revision watermark in
   the resource budget. Express destructive cleanup as an explicit target.
+  Equality compares the original parsed JSON before application defaults.
+  Reusing a revision for `{}` and `{"renew_days":30}` conflicts even if the
+  handler would decode them identically. Resend the original request or
+  increase the revision when changing it.
 - `is_ready()` checks whether the local inbox is open and has capacity.
-  `is_saturated()` takes a fresh Tenure snapshot and checks whether running
-  attempts fill `max_concurrent_attempts`. Queued work does not count.
+  `is_saturated()` checks whether all agent attempt slots are occupied,
+  including managed cleanup. Queued work does not count.
   Both methods can return true. The agent can still accept work, status
   queries and cancellations while all attempts are busy.
+  `snapshot()` and `subscribe()` describe runtime submissions. A running
+  submission may wait for a cleanup slot and cleanup can outlive a submission.
+  An operation timeout is a failed task in Tenure and `Failure::Timeout` in
+  agent status.
 - Observe controller failure with `wait()`. Await `shutdown()` for the drain
   and final checkpoint. A stopped workload can return a successful result
   during cleanup. Inspect `stop_requested` alongside its phase. Pending passes
   cancelled by shutdown keep their desired revision for the next startup.
-- A handler error produces `Failure::Application`. Use `ctx.emit()` for a safe
-  diagnostic and configure `Agent::builder(catalog).output(...)` to receive it.
-  The default sink discards records. The [tracing example](../solti/examples/agent_errors.rs)
-  logs the message locally and prints the receipt separately.
+
+## Errors and cancellation
+
+By default an error becomes `Failure::Application`. To publish a stable reason,
+return `HandlerError::Code("disk_full")`. Only the explicit code enters
+`Status.application_code` and the checkpoint. A code must contain 1–64
+lowercase ASCII letters, digits or underscores. An invalid code is omitted.
+Use public constants only. Arbitrary error text stays local. See the
+[tracing example](../solti/examples/agent_errors.rs) for an independent,
+sanitized diagnostic via `ctx.emit()`. The default sink discards messages.
+
+A requested stop can still end in success or failure. An explicit
+`HandlerError::Cancelled` after a stop gives `Phase::Cancelled`. Without a
+stop it is an application failure. The facade recognizes the corresponding
+`process::Error::Cancelled` and `container::Error::Cancelled` when those
+features are enabled. Direct `solti-agent` users enable its matching feature.
+Return the exact type or `Box<dyn Error + Send + Sync>`. Map custom wrappers
+explicitly. The agent never searches error strings or source chains.
 
 ## Trust and validation
 
@@ -105,10 +132,19 @@ custom stores and keep blocking calls off runtime worker threads. See the
 ## Recovery
 
 State is volatile unless a [Store](src/store.rs) is configured. Protect stored
-inputs and outputs. The agent records intent before running work. A failed save
-closes admission. After a crash incomplete commands become
-`Interrupted` and may already have affected external state. Supported
-resources resume with the current catalog's timeouts.
+inputs and outputs. The agent saves intent before launching work and saves
+a command's terminal status before returning it to waiters. A failed save
+closes admission. After a crash incomplete commands become `Interrupted`
+and may already have affected external state.
+
+For resources the agent restores the desired request and revision. It clears
+the previous observation and checks supported targets again with the current
+catalog's timeouts, even after a clean shutdown.
+
+Killing the agent with `SIGKILL` can leave a child or container running.
+When that matters, isolate the workload under a supervisor that owns its
+lifetime. Verify the external state before retrying interrupted commands.
+Use an application idempotency key for effects that must survive eviction.
 
 A saved `Apply` without a matching resource handler keeps its input, revision
 and resource slot. Other resources continue to run. Status reads, waits and

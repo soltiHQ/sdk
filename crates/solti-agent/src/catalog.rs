@@ -10,14 +10,15 @@ use std::time::Duration;
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use solti_runtime::{Context, RegisterCleanup, Workload};
+use solti_runtime::{Context, Workload};
 
+use crate::error::JobError;
 #[cfg(feature = "schema")]
 use crate::schema::Schema;
 use crate::{Access, Operation, Version};
 use crate::{AgentError, Capability, Failure, Kind, Request};
 
-type ResultFuture = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send>>;
+type ResultFuture = Pin<Box<dyn Future<Output = Result<Value, JobError>> + Send>>;
 type Launch = dyn Fn(Context) -> ResultFuture + Send + Sync;
 type Prepare = dyn Fn(&Value, usize) -> Result<Arc<Launch>, AgentError> + Send + Sync;
 
@@ -26,15 +27,18 @@ type Prepare = dyn Fn(&Value, usize) -> Result<Arc<Launch>, AgentError> + Send +
 #[derive(Clone)]
 pub(super) struct Job {
     launch: Arc<Launch>,
-    pub(super) timeout: Option<Duration>,
+    timeout: Option<Duration>,
 }
 
-impl Workload<Arc<RegisterCleanup>> for Job {
-    type Output = Value;
-    type Error = Failure;
-    async fn run(&self, ctx: Context, cleanup: Arc<RegisterCleanup>) -> Result<Value, Failure> {
-        // Dropping the attempt closes registration, even on timeout or panic.
-        (self.launch)(ctx.with_cleanup(Arc::downgrade(&cleanup))).await
+impl Job {
+    pub(super) async fn execute(&self, ctx: Context) -> Result<Value, JobError> {
+        let run = async { (self.launch)(ctx).await };
+        match self.timeout {
+            Some(limit) => tokio::time::timeout(limit, run)
+                .await
+                .map_err(|_| Failure::Timeout)?,
+            None => run.await,
+        }
     }
 }
 
@@ -60,7 +64,8 @@ impl fmt::Debug for RegisteredOperation<'_> {
 
 impl RegisteredOperation<'_> {
     /// Limit each attempt of this operation and version, excluding queue time.
-    /// Expiration drops the future. Waiting for managed process or container
+    /// The timer starts after acquiring an agent slot and requires the handler
+    /// to yield. Expiration drops the future. Waiting for process or container
     /// cleanup can extend the time until the agent reports the result.
     ///
     /// # Errors
@@ -254,11 +259,8 @@ impl Catalog {
                 let handler = handler.clone();
                 let input = input.clone();
                 Box::pin(async move {
-                    let output = handler
-                        .run(ctx, input)
-                        .await
-                        .map_err(|_| Failure::Application)?;
-                    crate::payload::encode(output, limit)
+                    let output = handler.run(ctx, input).await.map_err(JobError::handler)?;
+                    crate::payload::encode(output, limit).map_err(Into::into)
                 })
             }))
         };
@@ -315,7 +317,7 @@ impl Catalog {
             let request = request.clone();
             launch = Arc::new(move |ctx| {
                 if policy.check(&request).is_err() {
-                    Box::pin(std::future::ready(Err(Failure::Unauthorized)))
+                    Box::pin(std::future::ready(Err(Failure::Unauthorized.into())))
                 } else {
                     launch(ctx)
                 }
