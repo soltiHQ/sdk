@@ -2,7 +2,7 @@ version: '3'
 
 tasks:
   ci:
-    desc: Verify the local SDK alpha
+    desc: Verify the SDK
     cmds:
       - task: ci/fmt
       - task: ci/check
@@ -27,7 +27,15 @@ tasks:
         set -eu
         packages=$(cargo metadata --locked --no-deps --format-version 1)
         names=$(printf '%s' "$packages" | jq -r '.packages[].name')
-        test "$(printf '%s\n' "$names" | sort)" = "$(grep '^solti' .github/crates.txt | sort)"
+        order=$(grep -vE '^[[:space:]]*(#|$)' .github/crates.txt)
+        test "$(printf '%s\n' "$names" | sort)" = "$(printf '%s\n' "$order" | sort)"
+        printf '%s' "$packages" | jq -r --arg order "$order" '
+          ($order | split("\n")) as $crates
+          | .packages[] as $pkg
+          | $pkg.dependencies[] | select(.path) | .name as $dep
+          | select(($crates | index($dep)) >= ($crates | index($pkg.name)))
+          | error("\($dep) must precede \($pkg.name) in .github/crates.txt")
+        '
         for crate in $names; do
           cargo check --locked -p "$crate" --all-targets --no-default-features
           cargo check --locked -p "$crate" --all-targets --all-features
@@ -85,7 +93,17 @@ tasks:
   ci/audit:
     desc: Check lockfile against RustSec
     cmds:
-      - cargo audit -D warnings
+      - |
+        set -eu
+        if [ "${GITHUB_ACTIONS:-}" = true ] && ! command -v cargo-audit >/dev/null; then
+          cargo install cargo-audit --version 0.22.2 --locked
+        fi
+        cargo audit -D warnings
+
+  ci/publish/dry-run:
+    desc: Verify all SDK crates together without uploading
+    cmds:
+      - cargo publish --workspace --dry-run --locked --all-features --allow-dirty
 
   ci/package:
     desc: Inspect the local source package list for each crate

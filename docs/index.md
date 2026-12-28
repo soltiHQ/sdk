@@ -1,4 +1,4 @@
-# Solti SDK alpha
+# Solti SDK
 
 Use the [architecture guide](architecture.md) to choose your integration level.
 The [development plan](plan.md) tracks the stages and validation scenarios.

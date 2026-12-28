@@ -22,31 +22,31 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
 repository = "https://github.com/soltiHQ/sdk"
-publish = false
+publish = true
 
 [workspace.dependencies]
-solti-model = { path = "crates/solti-model" }
-solti-runner = { path = "crates/solti-runner" }
-solti-cli = { path = "crates/solti-cli", default-features = false }
-solti-secrets = { path = "crates/solti-secrets" }
-solti-test = { path = "crates/solti-test" }
-solti-tls = { path = "crates/solti-tls" }
-solti-cron = { path = "crates/solti-cron" }
-solti-container = { path = "crates/solti-container" }
-solti-prometheus = { path = "crates/solti-prometheus" }
-solti-storage = { path = "crates/solti-storage" }
-solti-observe = { path = "crates/solti-observe" }
-solti-opentelemetry = { path = "crates/solti-opentelemetry" }
-solti-tracing = { path = "crates/solti-tracing" }
-solti-runtime = { path = "crates/solti-runtime" }
-solti-process = { path = "crates/solti-process" }
-solti-agent = { path = "crates/solti-agent" }
-solti-podium = { path = "crates/solti-podium" }
+solti-model = { version = "0.1.0", path = "crates/solti-model" }
+solti-runner = { version = "0.1.0", path = "crates/solti-runner" }
+solti-cli = { version = "0.1.0", path = "crates/solti-cli", default-features = false }
+solti-secrets = { version = "0.1.0", path = "crates/solti-secrets" }
+solti-test = { version = "0.1.0", path = "crates/solti-test" }
+solti-tls = { version = "0.1.0", path = "crates/solti-tls" }
+solti-cron = { version = "0.1.0", path = "crates/solti-cron" }
+solti-container = { version = "0.1.0", path = "crates/solti-container" }
+solti-prometheus = { version = "0.1.0", path = "crates/solti-prometheus" }
+solti-storage = { version = "0.1.0", path = "crates/solti-storage" }
+solti-observe = { version = "0.1.0", path = "crates/solti-observe" }
+solti-opentelemetry = { version = "0.1.0", path = "crates/solti-opentelemetry" }
+solti-tracing = { version = "0.1.0", path = "crates/solti-tracing" }
+solti-runtime = { version = "0.1.0", path = "crates/solti-runtime" }
+solti-process = { version = "0.1.0", path = "crates/solti-process" }
+solti-agent = { version = "0.1.0", path = "crates/solti-agent" }
+solti-podium = { version = "0.1.0", path = "crates/solti-podium" }
 tenure = "0.0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

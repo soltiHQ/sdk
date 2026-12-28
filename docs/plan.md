@@ -1,6 +1,6 @@
 # План разработки и проверка Solti SDK
 
-Локальный срез `0.1.0-alpha.1`, минимальная версия Rust 1.100.1.
+Версия SDK `0.1.0`, минимальная версия Rust 1.100.1.
 Ветка SDK `solit-new-sdk`, ветка LMX `codex/solti-new-sdk`.
 SDK использует [Tenure 0.0.5](https://crates.io/crates/tenure/0.0.5) из crates.io.
 [Ревью](review.md) объясняет принятые решения и выявленные риски.

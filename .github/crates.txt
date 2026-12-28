@@ -1,4 +1,4 @@
-# Local dependency order. Publication is disabled.
+# Publish dependencies before their consumers, including optional features.
 solti-runtime
 solti-model
 solti-process

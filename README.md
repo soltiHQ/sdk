@@ -1,7 +1,7 @@
 # Solti SDK
 
 Build a local worker or a managed agent with Rust 1.100.1 and Tenure.
-Local alpha `0.1.0-alpha.1`. This branch starts a new API line. Existing
+Version `0.1.0` starts a new API line. Existing
 `0.0.x` applications require an explicit migration.
 
 [Development plan (RU)](docs/plan.md) · [Architecture](docs/architecture.md) ·
@@ -10,8 +10,7 @@ Local alpha `0.1.0-alpha.1`. This branch starts a new API line. Existing
 ## Start locally
 
 Cargo downloads [Tenure 0.0.5](https://crates.io/crates/tenure/0.0.5) from
-crates.io. The SDK workspace has publication disabled. The optional Unix
-adapters target macOS and Linux.
+crates.io. The optional Unix adapters target macOS and Linux.
 
 ```sh
 cargo run --locked -p solti --example local
@@ -21,7 +20,8 @@ cargo run --locked -p solti --features agent,tracing --example agent_errors
 task ci/consumer
 ```
 
-Depend on the facade in your local application, enabling only what you use.
+For local development, point your application at the facade. Once version
+`0.1.0` is published, use `solti = "0.1.0"` for the crates.io dependency.
 
 ```toml
 [dependencies]
@@ -157,4 +157,17 @@ cargo doc --locked --workspace --all-features --no-deps
 tests with and without optional features, documentation and example builds.
 HTTPS tests bind a temporary loopback port. Process tests run local Unix
 commands. The tests require no running Podium or external credentials.
-The audit uses Cargo Audit and the RustSec advisory database.
+The audit uses Cargo Audit and the RustSec advisory database. Install
+`cargo-audit` locally before running `task ci/audit`. GitHub Actions installs
+the pinned version when the command is missing.
+
+## Publishing the SDK
+
+Use one version for every SDK crate and its internal dependencies. Run
+`task ci/check` to check the order in [.github/crates.txt](.github/crates.txt),
+including optional dependencies. Run `task ci/publish/dry-run` to package and
+build all crates together without uploading. The dry run allows local edits.
+
+A matching `v<version>` tag on a commit in `main` triggers the
+[release workflow](.github/workflows/tag-publish.yml). It verifies the versions
+and publishes the crates in file order, with `solti` last.

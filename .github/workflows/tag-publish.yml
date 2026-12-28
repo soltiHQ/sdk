@@ -20,7 +20,5 @@ jobs:
     uses: soltiHQ/actions/.github/workflows/rust-release.yml@v1
     with:
       crates-file: .github/crates.txt
-      prepare-task: proto/vendor
-      allow-dirty: true
     secrets:
       crates-io-token: ${{ secrets.CRATES_IO_TOKEN }}

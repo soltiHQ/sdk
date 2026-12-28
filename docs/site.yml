@@ -7,7 +7,7 @@ version:
   provider: cargo
   package: solti
 navigation:
-  - title: Local alpha
+  - title: SDK
     pages:
       - index
       - architecture

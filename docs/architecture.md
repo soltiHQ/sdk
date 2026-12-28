@@ -133,7 +133,7 @@ directory, a single cooperating writer, a 128 MiB JSON snapshot, an atomic
 rename and filesystem sync. `SqliteStore` uses a single-row transaction
 under the same directory lock. Both store cleartext. Keep tokens outside snapshots. For larger stores
 or multiple hosts implement `Store` with the required fencing, durability and
-deadlines. This alpha provides no distributed coordination.
+deadlines. The SDK provides no distributed coordination.
 
 ## Observation and delivery
 
