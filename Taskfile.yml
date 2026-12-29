@@ -1,115 +1,165 @@
-version: '3'
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: '3.53.1'
+
+includes:
+  rust:
+    # v0.1.0
+    taskfile: https://raw.githubusercontent.com/mr-chelyshkin/tasks/3aa8c569bdc71b41fa50fc33f66e2ef1317813ed/taskfiles/rust/Taskfile.yml
+    internal: true
+  markdown:
+    # v0.1.0
+    taskfile: https://raw.githubusercontent.com/mr-chelyshkin/tasks/3aa8c569bdc71b41fa50fc33f66e2ef1317813ed/taskfiles/markdown/Taskfile.yml
+    internal: true
+
+vars:
+  markdown_paths: README.md
 
 tasks:
   ci:
-    desc: Verify the SDK
+    desc: Verify the SDK and its consumers
     cmds:
-      - task: ci/fmt
+      - task: ci/markdown/fmt
+      - task: ci/rust/fmt
+      - task: ci/rust/lint
+      - task: ci/rust/test
+      - task: ci/rust/docs
+      - task: ci/sdk
+
+  ci/rust/fmt:
+    desc: Check Rust formatting
+    cmds:
+      - task: rust:fmt
+      - task: rust:fmt
+        vars: { FMT_ARGS: '--manifest-path examples/consumer/Cargo.toml --all' }
+
+  ci/rust/lint:
+    desc: Run Clippy with warnings denied
+    cmds:
+      - for: [--no-default-features, --all-features]
+        task: rust:lint
+        vars: { LINT_ARGS: '--workspace --locked --all-targets {{.ITEM}} -- -D warnings' }
+
+  ci/rust/test:
+    desc: Run unit, documentation and integration tests
+    cmds:
+      - task: ci/test/unit
+      - task: ci/test/integration
+
+  ci/test/unit:
+    cmds:
+      - for: [--no-default-features, --all-features]
+        task: rust:test
+        vars: { TEST_ARGS: '--workspace --locked --lib {{.ITEM}}' }
+      - for: [--no-default-features, --all-features]
+        task: rust:test
+        vars: { TEST_ARGS: '--workspace --locked --doc {{.ITEM}}' }
+
+  ci/test/integration:
+    cmds:
+      - for: [--no-default-features, --all-features]
+        task: rust:test
+        vars: { TEST_ARGS: '--workspace --locked --tests {{.ITEM}}' }
+
+  ci/rust/docs:
+    desc: Check API documentation
+    cmds:
+      - for: [--no-default-features, --all-features]
+        task: rust:docs
+        vars: { DOCS_ARGS: '--workspace --locked --no-deps --document-private-items {{.ITEM}}' }
+
+  ci/rust/audit:
+    desc: Check the lockfile against RustSec
+    cmds:
+      - task: rust:audit
+        vars: { AUDIT_ARGS: '-D warnings' }
+
+  ci/sdk:
+    desc: Check the feature matrix, examples, consumers and package contents
+    cmds:
       - task: ci/check
-      - task: ci/clippy
-      - task: ci/test
-      - task: ci/docs
       - task: ci/build
       - task: ci/consumer
-
-  ci/fmt:
-    desc: Check workspace formatting
-    cmds:
-      - cargo fmt --all --check
-      - cargo fmt --manifest-path examples/consumer/Cargo.toml --all --check
+      - task: ci/package
 
   ci/check:
-    desc: Check both ends of the feature matrix and each adapter in isolation
+    desc: Check crate order and build each crate and facade feature in isolation
     cmds:
-      - cargo check --locked --workspace --all-targets --no-default-features
-      - cargo check --locked --workspace --all-targets --all-features
+      - task: rust:exec
+        vars:
+          CMD: sh -ec 'cargo metadata --locked --no-deps --format-version 1 > .cache/sdk-metadata.json'
       - |
         set -eu
-        packages=$(cargo metadata --locked --no-deps --format-version 1)
-        names=$(printf '%s' "$packages" | jq -r '.packages[].name')
+        metadata=.cache/sdk-metadata.json
         order=$(grep -vE '^[[:space:]]*(#|$)' .github/crates.txt)
-        test "$(printf '%s\n' "$names" | sort)" = "$(printf '%s\n' "$order" | sort)"
-        printf '%s' "$packages" | jq -r --arg order "$order" '
+        test "$(jq -r '.packages[].name' "$metadata" | sort)" = "$(printf '%s\n' "$order" | sort)"
+        jq -r --arg order "$order" '
           ($order | split("\n")) as $crates
           | .packages[] as $pkg
           | $pkg.dependencies[] | select(.path) | .name as $dep
           | select(($crates | index($dep)) >= ($crates | index($pkg.name)))
           | error("\($dep) must precede \($pkg.name) in .github/crates.txt")
-        '
-        for crate in $names; do
-          cargo check --locked -p "$crate" --all-targets --no-default-features
-          cargo check --locked -p "$crate" --all-targets --all-features
-        done
-        features=$(printf '%s' "$packages" | jq -r '.packages[] | select(.name == "solti") | .features | keys[] | select(. != "default")')
-        for feature in $features; do
-          cargo check --locked -p solti --all-targets --no-default-features --features "$feature"
-        done
-
-  ci/consumer:
-    desc: Run a separate Cargo workspace through the public facade
-    cmds:
-      - cargo clippy --locked --workspace --all-targets --manifest-path examples/consumer/Cargo.toml -- -D warnings
-      - cargo test --locked --manifest-path examples/consumer/Cargo.toml
-      - for: [documents, inventory, solti-consumer]
-        cmd: cargo run --locked --manifest-path examples/consumer/Cargo.toml -p {{.ITEM}}
-
-  ci/clippy:
-    desc: Reject warnings in both feature configurations
-    cmds:
-      - cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
-      - cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-
-  ci/test:
-    desc: Run unit, integration and documentation tests
-    cmds:
-      - cargo test --workspace --locked --no-default-features
-      - cargo test --workspace --locked --all-features
-
-  ci/test/unit:
-    cmds:
-      - cargo test --workspace --locked --lib --all-features
-      - cargo test --workspace --locked --doc --all-features
-      - cargo test --workspace --locked --lib --no-default-features
-      - cargo test --workspace --locked --doc --no-default-features
-
-  ci/test/integration:
-    cmds:
-      - cargo test --workspace --locked --tests --all-features
-      - cargo test --workspace --locked --tests --no-default-features
-
-  ci/docs:
-    desc: Check API documentation
-    env:
-      RUSTDOCFLAGS: '-D warnings'
-    cmds:
-      - cargo doc --locked --workspace --no-deps --no-default-features --document-private-items
-      - cargo doc --locked --workspace --no-deps --all-features --document-private-items
+        ' "$metadata"
+        jq -r '.packages[] | select(.name == "solti") | .features | keys[] | select(. != "default")' "$metadata" > .cache/sdk-features
+      - for: [--no-default-features, --all-features]
+        task: rust:check
+        vars: { CHECK_ARGS: '--workspace --locked --all-targets {{.ITEM}}' }
+      - task: rust:exec
+        vars:
+          CMD: |
+            sh -eu -c '
+              for crate in $(grep "^solti" .github/crates.txt); do
+                cargo check --locked -p "$crate" --all-targets --no-default-features
+                cargo check --locked -p "$crate" --all-targets --all-features
+              done
+              while read -r feature; do
+                cargo check --locked -p solti --all-targets --no-default-features --features "$feature"
+              done < .cache/sdk-features
+            '
 
   ci/build:
     desc: Build examples
     cmds:
-      - cargo build --locked -p solti --all-features --examples
+      - task: rust:build
+        vars: { CRATE: solti, BUILD_ARGS: '--locked --all-features --examples' }
 
-  ci/audit:
-    desc: Check lockfile against RustSec
+  ci/consumer:
+    desc: Run a separate Cargo workspace through the public facade
     cmds:
-      - |
-        set -eu
-        if [ "${GITHUB_ACTIONS:-}" = true ] && ! command -v cargo-audit >/dev/null; then
-          cargo install cargo-audit --version 0.22.2 --locked
-        fi
-        cargo audit -D warnings
+      - task: rust:lint
+        vars: { LINT_ARGS: '--locked --workspace --all-targets --manifest-path examples/consumer/Cargo.toml -- -D warnings' }
+      - task: rust:test
+        vars: { TEST_ARGS: '--locked --manifest-path examples/consumer/Cargo.toml' }
+      - for: [documents, inventory, solti-consumer]
+        task: rust:exec
+        vars: { CMD: 'cargo run --locked --manifest-path examples/consumer/Cargo.toml -p {{.ITEM}}' }
+
+  ci/package:
+    desc: Inspect package contents across the workspace
+    cmds:
+      - task: rust:package/list
+        vars: { CRATE: '*', PACKAGE_LIST_ARGS: '--locked --allow-dirty' }
 
   ci/publish/dry-run:
     desc: Verify all SDK crates together without uploading
     cmds:
-      - cargo publish --workspace --dry-run --locked --all-features --allow-dirty
+      - task: rust:publish/dry-run
+        vars: { CRATE: '*', PUBLISH_DRY_RUN_ARGS: '--all-features --locked --allow-dirty' }
 
-  ci/package:
-    desc: Inspect the local source package list for each crate
+  ci/markdown/fmt:
+    desc: Check Markdown formatting
     cmds:
-      - |
-        set -eu
-        for crate in $(grep '^solti' .github/crates.txt); do
-          cargo package -p "$crate" --list --allow-dirty --locked
-        done
+      - task: markdown:fmt
+        vars:
+          FMT_ARGS: '{{.markdown_paths}}'
+
+  rust/fmt/fix:
+    desc: Fix format Rust sources
+    cmds:
+      - task: rust:fmt/fix
+
+  markdown/fix:
+    desc: Fix format Markdown sources
+    cmds:
+      - task: markdown:fmt/fix
+        vars:
+          FMT_ARGS: '{{.markdown_paths}}'

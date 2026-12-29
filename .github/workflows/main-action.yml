@@ -8,10 +8,8 @@ concurrency:
   group: main-action-${{ github.ref }}
   cancel-in-progress: false
 
-permissions: {
-  contents: read,
-  actions: write
-}
+permissions:
+  contents: read
 
 jobs:
   origin:
@@ -49,12 +47,4 @@ jobs:
     name: ci
     needs: origin
     if: needs.origin.outputs.direct == 'true'
-    uses: soltiHQ/actions/.github/workflows/rust-ci.yml@v1
-    with:
-      workspace: true
-
-  docs:
-    name: docs
-    needs: origin
-    if: needs.origin.outputs.direct == 'true'
-    uses: soltiHQ/actions/.github/workflows/docs-ci.yml@v1
+    uses: ./.github/workflows/ci.yml

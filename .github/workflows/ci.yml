@@ -1,0 +1,51 @@
+name: SDK CI
+
+on: workflow_call
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    uses: mr-chelyshkin/actions/.github/workflows/ci-rust.yml@772ed02edbc40cbc539a507e0f55972da7cc7c8e # v3
+    with:
+      cache-key-prefix: solti-sdk-rust-v1
+      cache-dependency-path: |
+        Cargo.lock
+        Cargo.toml
+        rust-toolchain.toml
+
+  sdk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Markdown formatting
+        uses: mr-chelyshkin/actions/task-run@772ed02edbc40cbc539a507e0f55972da7cc7c8e # v3
+        with:
+          task: ci/markdown/fmt
+      - name: Check SDK features, examples, consumers and packages
+        uses: mr-chelyshkin/actions/task-run@772ed02edbc40cbc539a507e0f55972da7cc7c8e # v3
+        with:
+          task: ci/sdk
+
+  preflight:
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mr-chelyshkin/actions/task-run@772ed02edbc40cbc539a507e0f55972da7cc7c8e # v3
+        with:
+          task: ci/publish/dry-run
+
+  gate:
+    if: always()
+    needs: [rust, sdk]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: mr-chelyshkin/actions/job-results-check@772ed02edbc40cbc539a507e0f55972da7cc7c8e # v3
+        with:
+          results: ${{ toJSON(needs) }}

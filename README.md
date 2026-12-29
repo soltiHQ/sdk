@@ -1,11 +1,12 @@
 # Solti SDK
 
-Build a local worker or a managed agent with Rust 1.100.1 and Tenure.
-Version `0.1.0` starts a new API line. Existing
-`0.0.x` applications require an explicit migration.
+Build a local worker or a managed agent with Rust 1.100.1 and Tenure. Version
+`0.1.0` starts a new API line. Existing `0.0.x` applications require an explicit
+migration.
 
 [Development plan (RU)](docs/plan.md) · [Architecture](docs/architecture.md) ·
-[Processes](crates/solti-process/README.md) · [Podium protocol](crates/solti-podium/README.md)
+[Processes](crates/solti-process/README.md) ·
+[Podium protocol](crates/solti-podium/README.md)
 
 ## Start locally
 
@@ -48,10 +49,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 With the `agent` feature the same function can be registered using
-`catalog.command("double", 1, double)?`. Use `catalog.resource` for
-idempotent convergence. The [agent example](crates/solti/examples/agent.rs)
-demonstrates both modes and repairs simulated drift without a control plane.
-The [error reporting example](crates/solti/examples/agent_errors.rs) uses
+`catalog.command("double", 1, double)?`. Use `catalog.resource` for idempotent
+convergence. The [agent example](crates/solti/examples/agent.rs) demonstrates
+both modes and repairs simulated drift without a control plane. The
+[error reporting example](crates/solti/examples/agent_errors.rs) uses
 `ctx.emit()` and `tracing` to log a simulated disk error to stderr. The JSON
 receipt on stdout includes `"failure":"application"` and the public
 `"application_code":"disk_full"`. The diagnostic stays local.
@@ -59,36 +60,38 @@ receipt on stdout includes `"failure":"application"` and the public
 ## Agent guarantees
 
 - **Admission and result.** A receipt can still say `running`. Use
-  [`dispatch_and_wait`](crates/solti-agent/README.md#admission-and-results)
-  to wait for completion and managed cleanup. A command ID prevents another
-  execution only while the agent retains the record. Use an application key
-  to deduplicate external effects across crashes and eviction.
+  [`dispatch_and_wait`](crates/solti-agent/README.md#admission-and-results) to
+  wait for completion and managed cleanup. A command ID prevents another
+  execution only while the agent retains the record. Use an application key to
+  deduplicate external effects across crashes and eviction.
 - **Concurrency.** An attempt holds one slot through registered process and
-  container cleanup. Its timeout starts after acquiring the slot. Cleanup
-  can outlast the timeout or stop grace. Check `is_saturated()` for occupied
-  slots and `is_ready()` for local admission.
-- **Delivery.** The [standalone HTTPS worker](crates/solti-podium/README.md#reliability-and-limits)
-  retries network and protocol failures by default while accepted work runs.
-  A pending report blocks further pulls, including remote cancellation.
-  A failed state save closes admission.
+  container cleanup. Its timeout starts after acquiring the slot. Cleanup can
+  outlast the timeout or stop grace. Check `is_saturated()` for occupied slots
+  and `is_ready()` for local admission.
+- **Delivery.** The
+  [standalone HTTPS worker](crates/solti-podium/README.md#reliability-and-limits)
+  retries network and protocol failures by default while accepted work runs. A
+  pending report blocks further pulls, including remote cancellation. A failed
+  state save closes admission.
 - **Output.** [Live logs](crates/solti-observe/README.md#live-output) use
   bounded queues and can be lost. Read command results through the agent.
-  Configure a [persistent store](crates/solti-agent/README.md#recovery)
-  for recovery after restart.
+  Configure a [persistent store](crates/solti-agent/README.md#recovery) for
+  recovery after restart.
 
 ## Choose an entry point
 
 Use `solti-runtime` directly for a worker that needs only Tenure and typed
 workloads. The `solti` facade also exposes `observe` and `metrics` even with
 `default-features = false`. The [three independent consumers](examples/consumer)
-use a separate Cargo workspace. Run `task ci/consumer` to build each
-application with its own features. [Documents](examples/consumer/documents/src/main.rs) uses the
-runtime alone. [Inventory](examples/consumer/inventory/src/main.rs) uses
-a locally registered command and a typed receipt. [Probe](examples/consumer/src/main.rs)
-schedules an inline two-step check with a shared cancellation context.
+use a separate Cargo workspace. Run `task ci/consumer` to build each application
+with its own features. [Documents](examples/consumer/documents/src/main.rs) uses
+the runtime alone. [Inventory](examples/consumer/inventory/src/main.rs) uses a
+locally registered command and a typed receipt.
+[Probe](examples/consumer/src/main.rs) schedules an inline two-step check with a
+shared cancellation context.
 
 | Crate | Facade feature | Public API |
-| --- | --- | --- |
+| -- | -- | -- |
 | [solti-runtime](crates/solti-runtime) | built in | `Runtime::submit`, `submit_with_timeout`, `task`, `Workload`, `Context` |
 | [solti-runner](crates/solti-runner) | `runner` | `Runner::submit`, `Admission`, `Job::wait` |
 | [solti-process](crates/solti-process) | `process` | `Command`, `Allowlist`, `Local`, `Executor`, `process::run_with` and `inspect_with` |
@@ -110,16 +113,15 @@ schedules an inline two-step check with a shared cancellation context.
 | [solti-test](crates/solti-test) | `test-util` | `TestContext`, `Recorder`, `MockWorkload`, `MockExecutor` with `process` |
 
 Applications own Tokio, external services and credentials. A local command
-template authorizes its entire executable and fixed argument list. Expose
-only typed, validated inputs to remote callers. Keep operation selection,
-paths, environment and permissions within the host's trust boundary.
+template authorizes its entire executable and fixed argument list. Expose only
+typed, validated inputs to remote callers. Keep operation selection, paths,
+environment and permissions within the host's trust boundary.
 
 ### Signals and inline workflows
 
-On Unix, enable `signal` to call `solti::cli::shutdown_signal()` without
-pulling in the command parser. Enable `cli` if you also need `Cli` or
-`read_json`. The `workflow` feature keeps the existing
-`solti::workflow::{then, Error}` imports.
+On Unix, enable `signal` to call `solti::cli::shutdown_signal()` without pulling
+in the command parser. Enable `cli` if you also need `Cli` or `read_json`. The
+`workflow` feature keeps the existing `solti::workflow::{then, Error}` imports.
 
 If you depend on individual crates, update the following direct dependencies.
 
@@ -133,33 +135,37 @@ If you depend on individual crates, update the following direct dependencies.
 ## Check a standalone worker
 
 [worker.rs](crates/solti/examples/worker.rs) uses the same preparation function
-for validation and service mode. A local JSON configuration contains `url`
-(an HTTPS base URL) and `token_file` (an absolute path to an owner-controlled
+for validation and service mode. A local JSON configuration contains `url` (an
+HTTPS base URL) and `token_file` (an absolute path to an owner-controlled
 one-line token file, mode 0600). Use a dummy token for an offline check.
 
 ```sh
 cargo run --locked -p solti --features cli,http,secrets --example worker -- check-config --config /path/to/worker.json
 ```
 
-`check-config` validates local settings. `capabilities` lists operations.
-Both exit before any exchange. `agent` (alias `run`) requires a compatible server.
+`check-config` validates local settings. `capabilities` lists operations. Both
+exit before any exchange. `agent` (alias `run`) requires a compatible server.
 The proposed Podium contract is local to this SDK.
 
 ## Verification
 
 ```sh
 task ci
-task ci/audit
+task ci/rust/audit
 cargo doc --locked --workspace --all-features --no-deps
 ```
 
-`task ci` requires Task and jq. It runs rustfmt, isolated builds, Clippy with warnings denied,
-tests with and without optional features, documentation and example builds.
-HTTPS tests bind a temporary loopback port. Process tests run local Unix
-commands. The tests require no running Podium or external credentials.
-The audit uses Cargo Audit and the RustSec advisory database. Install
-`cargo-audit` locally before running `task ci/audit`. GitHub Actions installs
-the pinned version when the command is missing.
+Use Task 3.53.1 or newer, Git, Docker and jq. The first run downloads the
+[pinned Taskfiles](Taskfile.yml) and container images. The Rust image follows
+`rust-toolchain.toml` and includes Clippy, rustfmt and cargo-audit.
+
+`task ci` runs the Markdown and Rust formatters in check mode, Clippy, tests
+with and without optional features, API documentation, and the SDK checks.
+`task ci/sdk` runs the isolated feature builds, examples, external consumers and
+package listing. HTTPS tests bind a temporary loopback port. Process tests run
+Unix commands inside the container. No Podium server or external credentials are
+required. Run `task ci/rust/audit` separately to check dependencies against the
+RustSec advisory database.
 
 ## Publishing the SDK
 
