@@ -110,6 +110,15 @@ tombstones. JSON input and result budgets default to 64 KiB each, at most
 64 container levels. These limits cover encoded data. Workload allocations,
 external process memory and filesystem effects require application limits.
 
+When a command evicts the oldest completed entry, the controller removes
+it from the history before saving the new intent. To keep large JSON drops
+off the admission path, the new attempt can take ownership of the evicted
+input and release it before waiting for an agent slot. That input can stay
+in memory during the save and until the attempt starts or is dropped.
+If the active count has reached `max_concurrent_attempts`, the controller
+releases the input itself. This bounds the number of deferred inputs, while
+the encoded payload limit does not bound their in-memory size.
+
 ## Recovery
 
 The controller serializes [Store](../crates/solti-agent/src/store.rs) calls.

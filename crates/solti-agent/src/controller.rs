@@ -10,12 +10,11 @@ use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use serde_json::Value;
 use solti_runtime::{
     AttemptError, CancelResult, Completion, Context, Control, RegisterCleanup, Runtime, TaskError,
-    Workload,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::catalog::Job;
+use crate::catalog::{Job, Resource};
 use crate::error::JobError;
 use crate::store::Record;
 use crate::{Access, Receipt};
@@ -53,27 +52,28 @@ async fn storage_operation<T>(
 }
 
 struct Attempt {
+    evicted_input: Option<Value>,
+    job: Job,
     slots: Arc<Semaphore>,
     owners: watch::Sender<bool>,
 }
 
-impl Workload<Attempt> for Job {
-    type Output = Value;
-    type Error = JobError;
-
-    async fn run(&self, ctx: Context, attempt: Attempt) -> Result<Value, JobError> {
-        // Tenure releases its permit when a handler is dropped. A previous
-        // attempt may still own an agent slot while its adapters clean up.
-        let Some(Ok(permit)) = ctx.run_until_cancelled(attempt.slots.acquire_owned()).await else {
-            return Err(JobError::Cancelled);
-        };
-        if ctx.is_cancelled() {
-            return Err(JobError::Cancelled);
-        }
-        let cleanup = cleanup_scope(permit, attempt.owners);
-        self.execute(ctx.with_cleanup(Arc::downgrade(&cleanup)))
-            .await
+async fn run(ctx: Context, attempt: Attempt) -> Result<Value, JobError> {
+    // Free the old JSON off the admission path, before waiting for a slot.
+    drop(attempt.evicted_input);
+    // Tenure releases its permit when a handler is dropped. A previous
+    // attempt may still own an agent slot while its adapters clean up.
+    let Some(Ok(permit)) = ctx.run_until_cancelled(attempt.slots.acquire_owned()).await else {
+        return Err(JobError::Cancelled);
+    };
+    if ctx.is_cancelled() {
+        return Err(JobError::Cancelled);
     }
+    let cleanup = cleanup_scope(permit, attempt.owners);
+    attempt
+        .job
+        .execute(ctx.with_cleanup(Arc::downgrade(&cleanup)))
+        .await
 }
 
 // Dropping the handler closes the stop channel, including for an adapter
@@ -121,7 +121,7 @@ pub(super) struct Controller<S> {
     store: S,
     state: Checkpoint,
     commands: usize,
-    resources: BTreeMap<String, Job>,
+    resources: BTreeMap<String, Resource>,
     active: BTreeMap<String, Active>,
     completions: FuturesUnordered<Pending>,
 }
@@ -144,7 +144,7 @@ impl<S: Store> Controller<S> {
         for (id, record) in &mut state.make_mut().records {
             if let Request::Apply { revision, .. } = &record.request {
                 access.check(&record.request)?;
-                let job = match catalog.prepare(&record.request, limits.payload, &access) {
+                let job = match catalog.prepare_resource(&record.request, limits.payload, &access) {
                     Ok(job) => job,
                     // Keep the original request and revision without scheduling it.
                     Err(AgentError::Unsupported) => continue,
@@ -400,17 +400,20 @@ impl<S: Store> Controller<S> {
         let job = self
             .catalog
             .prepare(&request, self.limits.payload, &self.access)?;
-        if self.commands >= self.limits.commands {
-            let oldest = self
-                .state
-                .make_mut()
-                .completed
-                .pop_front()
-                .ok_or(AgentError::Capacity)?;
-            self.state.make_mut().records.remove(&oldest);
+        let evicted_input = if self.commands >= self.limits.commands {
+            let state = self.state.make_mut();
+            let oldest = state.completed.pop_front().ok_or(AgentError::Capacity)?;
+            // Limit deferred drops to the attempt budget, even with a full queue.
+            match state.records.remove(&oldest).map(|r| r.request) {
+                Some(Request::Run { input, .. }) if self.active.len() < self.limits.attempts => {
+                    Some(input)
+                }
+                _ => None,
+            }
         } else {
             self.commands += 1;
-        }
+            None
+        };
         let status = Status::new(id.clone(), None, Phase::Running);
         self.state.make_mut().records.insert(
             id.clone(),
@@ -420,7 +423,7 @@ impl<S: Store> Controller<S> {
             },
         );
         self.save().await?;
-        self.launch(id, job)?;
+        self.launch(id, job, evicted_input)?;
         Ok(status)
     }
 
@@ -428,7 +431,7 @@ impl<S: Store> Controller<S> {
         let phase = if matches!(request, Request::Apply { .. }) {
             let job = self
                 .catalog
-                .prepare(&request, self.limits.payload, &self.access)?;
+                .prepare_resource(&request, self.limits.payload, &self.access)?;
             self.resources.insert(id.clone(), job);
             Phase::Running
         } else {
@@ -461,20 +464,22 @@ impl<S: Store> Controller<S> {
                 let _ = control.cancel(self.limits.grace);
             }
         } else if let Some(job) = self.resources.get(&id) {
-            self.launch(id, job.clone())?;
+            self.launch(id, job.attempt(), None)?;
         }
         Ok(status)
     }
 
-    fn launch(&mut self, id: String, job: Job) -> Exit {
+    fn launch(&mut self, id: String, job: Job, evicted_input: Option<Value>) -> Exit {
         let (tx, mut owners) = watch::channel(true);
         let attempt = Attempt {
+            evicted_input,
+            job,
             slots: self.slots.clone(),
             owners: tx,
         };
         let handle = self
             .runtime
-            .submit(id.clone(), job, attempt)
+            .submit(id.clone(), run, attempt)
             .map_err(|_| AgentError::Runtime)?;
         // New revisions and restored resources already start in Running.
         // A periodic check keeps this revision's last completed observation.
@@ -508,10 +513,10 @@ impl<S: Store> Controller<S> {
             .resources
             .iter()
             .filter(|(id, _)| !self.active.contains_key(*id))
-            .map(|(id, job)| (id.clone(), job.clone()))
+            .map(|(id, job)| (id.clone(), job.attempt()))
             .collect();
         for (id, job) in idle {
-            self.launch(id, job)?;
+            self.launch(id, job, None)?;
         }
         Ok(())
     }
@@ -542,7 +547,7 @@ impl<S: Store> Controller<S> {
         if active.revision != record.status.revision {
             if let Some(job) = self.resources.get(&id) {
                 if !closing {
-                    self.launch(id, job.clone())?;
+                    self.launch(id, job.attempt(), None)?;
                 }
             } else {
                 record.status.phase = Phase::Removed;

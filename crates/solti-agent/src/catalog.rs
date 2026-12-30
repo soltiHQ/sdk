@@ -19,27 +19,97 @@ use crate::{Access, Operation, Version};
 use crate::{AgentError, Capability, Failure, Kind, Request};
 
 type ResultFuture = Pin<Box<dyn Future<Output = Result<Value, JobError>> + Send>>;
-type Launch = dyn Fn(Context) -> ResultFuture + Send + Sync;
-type Prepare = dyn Fn(&Value, usize) -> Result<Arc<Launch>, AgentError> + Send + Sync;
+type Command = Box<dyn FnOnce(Context) -> ResultFuture + Send>;
+type Repeat = Arc<dyn Fn(Context) -> ResultFuture + Send + Sync>;
+type Prepare = dyn Fn(&Value, usize) -> Result<Launch, AgentError> + Send + Sync;
 
-/// The only erased boundary. Decode before admission, retain typed inputs
-/// across convergence passes and construct a fresh future on each attempt.
+pub(super) enum Launch {
+    Command(Command),
+    Resource(Repeat),
+}
+
+/// Only reusable resource jobs are retained by the controller.
+pub(super) struct Job<L = Launch> {
+    launch: L,
+    settings: Settings,
+}
+
 #[derive(Clone)]
-pub(super) struct Job {
-    launch: Arc<Launch>,
+struct Settings {
     timeout: Option<Duration>,
+    revision: Option<u64>,
+    policy: Option<Arc<(Access, Request)>>,
+}
+
+pub(super) type Resource = Job<Repeat>;
+
+impl Resource {
+    pub(super) fn attempt(&self) -> Job {
+        Job {
+            launch: Launch::Resource(self.launch.clone()),
+            settings: self.settings.clone(),
+        }
+    }
 }
 
 impl Job {
-    pub(super) async fn execute(&self, ctx: Context) -> Result<Value, JobError> {
-        let run = async { (self.launch)(ctx).await };
-        match self.timeout {
+    pub(super) async fn execute(self, ctx: Context) -> Result<Value, JobError> {
+        let run = async move {
+            if let Some(policy) = self.settings.policy {
+                let (access, request) = policy.as_ref();
+                access.check(request).map_err(|_| Failure::Unauthorized)?;
+            }
+            let ctx = match self.settings.revision {
+                Some(rev) => ctx.with_revision(rev),
+                None => ctx,
+            };
+            match self.launch {
+                Launch::Command(start) => start(ctx).await,
+                Launch::Resource(start) => start(ctx).await,
+            }
+        };
+        match self.settings.timeout {
             Some(limit) => tokio::time::timeout(limit, run)
                 .await
                 .map_err(|_| Failure::Timeout)?,
             None => run.await,
         }
     }
+}
+
+fn run<I: Send + 'static, W: Workload<I>>(
+    handler: Arc<W>,
+    ctx: Context,
+    input: I,
+    limit: usize,
+) -> ResultFuture
+where
+    W::Output: Serialize,
+{
+    Box::pin(async move {
+        let output = handler.run(ctx, input).await.map_err(JobError::handler)?;
+        crate::payload::encode(output, limit).map_err(Into::into)
+    })
+}
+
+fn command<I: Send + 'static, W: Workload<I>>(handler: Arc<W>, input: I, limit: usize) -> Launch
+where
+    W::Output: Serialize,
+{
+    Launch::Command(Box::new(move |ctx| run(handler, ctx, input, limit)))
+}
+
+fn resource<I: Clone + Send + Sync + 'static, W: Workload<I>>(
+    handler: Arc<W>,
+    input: I,
+    limit: usize,
+) -> Launch
+where
+    W::Output: Serialize,
+{
+    Launch::Resource(Arc::new(move |ctx| {
+        run(handler.clone(), ctx, input.clone(), limit)
+    }))
 }
 
 struct Handler {
@@ -103,7 +173,8 @@ impl Catalog {
         Self::default()
     }
 
-    /// Registers a typed one-shot command.
+    /// Registers a typed one-shot command. The decoded input moves into the
+    /// handler and need not implement `Clone` or `Sync`.
     ///
     /// # Errors
     ///
@@ -115,7 +186,7 @@ impl Catalog {
         handler: W,
     ) -> Result<RegisteredOperation<'_>, AgentError>
     where
-        I: DeserializeOwned + Clone + Send + Sync + 'static,
+        I: DeserializeOwned + Send + 'static,
         W: Workload<I>,
         W::Output: Serialize,
     {
@@ -124,6 +195,7 @@ impl Catalog {
             version,
             Kind::Command,
             handler,
+            command,
             #[cfg(feature = "schema")]
             None,
         )
@@ -131,6 +203,7 @@ impl Catalog {
 
     /// Registers an idempotent resource converger. Success means the state
     /// was verified. Errors are retried on the next scheduled pass.
+    /// Each pass receives a clone of the retained input.
     ///
     /// # Errors
     ///
@@ -151,13 +224,15 @@ impl Catalog {
             version,
             Kind::Resource,
             handler,
+            resource,
             #[cfg(feature = "schema")]
             None,
         )
     }
 
-    /// Register a command whose generated input schema is advertised and
-    /// checked before deserialization. Schema references must be self-contained.
+    /// Like [`Self::command`], moves the decoded input into the handler.
+    /// The agent advertises the generated input schema and checks it before
+    /// deserialization. Schema references must be self-contained.
     ///
     /// # Errors
     /// Returns an error for invalid registrations or unbuildable schemas.
@@ -169,7 +244,7 @@ impl Catalog {
         handler: W,
     ) -> Result<RegisteredOperation<'_>, AgentError>
     where
-        I: DeserializeOwned + Clone + Send + Sync + schemars::JsonSchema + 'static,
+        I: DeserializeOwned + Send + schemars::JsonSchema + 'static,
         W: Workload<I>,
         W::Output: Serialize,
     {
@@ -178,6 +253,7 @@ impl Catalog {
             version,
             Kind::Command,
             handler,
+            command,
             Some(Schema::generate::<I>()?),
         )
     }
@@ -204,6 +280,7 @@ impl Catalog {
             version,
             Kind::Resource,
             handler,
+            resource,
             Some(Schema::generate::<I>()?),
         )
     }
@@ -233,10 +310,11 @@ impl Catalog {
         version: impl TryInto<Version>,
         kind: Kind,
         handler: W,
+        bind: fn(Arc<W>, I, usize) -> Launch,
         #[cfg(feature = "schema")] schema: Option<Schema>,
     ) -> Result<RegisteredOperation<'_>, AgentError>
     where
-        I: DeserializeOwned + Clone + Send + Sync + 'static,
+        I: DeserializeOwned + Send + 'static,
         W: Workload<I>,
         W::Output: Serialize,
     {
@@ -252,17 +330,9 @@ impl Catalog {
             return Err(AgentError::Duplicate);
         };
         let handler = Arc::new(handler);
-        let prepare = move |raw: &Value, limit| -> Result<Arc<Launch>, AgentError> {
-            let input: I = I::deserialize(raw).map_err(|_| AgentError::InvalidInput)?;
-            let handler = handler.clone();
-            Ok(Arc::new(move |ctx| {
-                let handler = handler.clone();
-                let input = input.clone();
-                Box::pin(async move {
-                    let output = handler.run(ctx, input).await.map_err(JobError::handler)?;
-                    crate::payload::encode(output, limit).map_err(Into::into)
-                })
-            }))
+        let prepare = move |raw: &Value, limit| {
+            let input = I::deserialize(raw).map_err(|_| AgentError::InvalidInput)?;
+            Ok(bind(handler.clone(), input, limit))
         };
         Ok(RegisteredOperation(entry.insert_entry(Handler {
             kind,
@@ -310,25 +380,34 @@ impl Catalog {
         }
         // Deserialize can call user code. Contain an unwinding decoder like
         // an invalid payload, before touching the previous desired state.
-        let mut launch = catch_unwind(AssertUnwindSafe(|| (handler.prepare)(input, limit)))
+        let launch = catch_unwind(AssertUnwindSafe(|| (handler.prepare)(input, limit)))
             .map_err(|_| AgentError::InvalidInput)??;
-        if access.0.is_some() {
-            let policy = access.clone();
-            let request = request.clone();
-            launch = Arc::new(move |ctx| {
-                if policy.check(&request).is_err() {
-                    Box::pin(std::future::ready(Err(Failure::Unauthorized.into())))
-                } else {
-                    launch(ctx)
-                }
-            });
-        }
-        if let Some(rev) = revision {
-            launch = Arc::new(move |ctx| launch(ctx.with_revision(rev)));
-        }
         Ok(Job {
             launch,
-            timeout: handler.timeout,
+            settings: Settings {
+                timeout: handler.timeout,
+                revision,
+                policy: access
+                    .0
+                    .as_ref()
+                    .map(|_| Arc::new((access.clone(), request.clone()))),
+            },
+        })
+    }
+
+    pub(super) fn prepare_resource(
+        &self,
+        request: &Request,
+        limit: usize,
+        access: &Access,
+    ) -> Result<Resource, AgentError> {
+        let job = self.prepare(request, limit, access)?;
+        let Launch::Resource(launch) = job.launch else {
+            return Err(AgentError::Unsupported);
+        };
+        Ok(Resource {
+            launch,
+            settings: job.settings,
         })
     }
 }

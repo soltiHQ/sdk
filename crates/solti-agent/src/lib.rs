@@ -361,7 +361,10 @@ impl<S: Store> AgentBuilder<S> {
     }
 
     /// Bounds active and retained commands together (default 256).
-    /// A new command can evict the oldest completed command.
+    /// A new command can evict the oldest completed command. Eviction ends
+    /// deduplication immediately. The new attempt may hold the old JSON input
+    /// until it starts or is dropped. The [attempt limit](Self::max_concurrent_attempts)
+    /// also bounds the number of inputs awaiting release.
     pub fn max_commands(mut self, count: usize) -> Self {
         self.limits.commands = count;
         self

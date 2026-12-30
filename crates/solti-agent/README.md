@@ -23,6 +23,17 @@ agent.shutdown().await?;
 
 ## Admission and results
 
+`Catalog::command` takes an input type that implements
+`DeserializeOwned + Send + 'static`. The agent moves the decoded value into
+the handler once. The input needs neither `Clone` nor `Sync`.
+`command_with_schema` also requires `JsonSchema`. Resource inputs still
+require `Clone + Sync` because the agent keeps the desired value and clones
+it for each pass. All handlers must be `Send + Sync`.
+
+The original JSON request stays in the command history for deduplication.
+With an authorization policy, the agent also keeps a copy of the request
+to check permissions again before execution.
+
 - `dispatch` returns a receipt. `status(id)` reads the retained status without
   waiting for completion. A new revision or restored resource starts in
   `Running` without a result. During a periodic recheck of the same revision,

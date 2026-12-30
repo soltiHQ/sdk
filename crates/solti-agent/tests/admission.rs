@@ -11,6 +11,28 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[tokio::test]
+async fn command_consumes_a_send_only_input() {
+    use std::{cell::RefCell, sync::atomic::AtomicU32};
+
+    async fn echo(_: Context, value: RefCell<AtomicU32>) -> Result<u32, ()> {
+        tokio::task::yield_now().await;
+        Ok(value.into_inner().into_inner())
+    }
+
+    let mut catalog = Catalog::new();
+    catalog.command("echo", 1, echo).unwrap();
+    #[cfg(feature = "schema")]
+    catalog.command_with_schema("echo", 2, echo).unwrap();
+    let agent = Agent::builder(catalog).build().await.unwrap();
+    for cap in agent.capabilities() {
+        let request = Request::run(cap.version.to_string(), "echo", cap.version, 42).unwrap();
+        let done = agent.dispatch_and_wait(request).await.unwrap();
+        assert_eq!(done.output, Some(json!(42)));
+    }
+    agent.shutdown().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn command_result_is_bound_at_admission_even_if_edged_out_of_history() {
     let mut catalog = Catalog::new();
