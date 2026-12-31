@@ -4,7 +4,8 @@
 //!
 //! [`Admission::Join`] compares an explicit application-provided identity
 //! within one key. The existing input, name and cancellation signal win.
-//! Results are shared through `Arc`, so neither input nor result needs `Clone`.
+//! Results are shared through `Arc`. Only [retries](Runner::with_retries) require
+//! a cloneable input.
 //!
 //! ```
 //! use solti_runner::{Admission, Config, Runner};
@@ -24,6 +25,7 @@
 pub use solti_runtime::ConcurrencyLimit;
 use solti_runtime::{
     Completion, ConfigError, Handle, Key, Runtime, SubmitError, Supervisor, Workload,
+    policy::Restart,
 };
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
@@ -258,12 +260,47 @@ impl<T, E> Drop for Reservation<T, E> {
     }
 }
 
-type Launch<I, T, E> = dyn Fn(&Runtime, Key, I) -> Result<Handle<T, E>, SubmitError> + Send + Sync;
+// Only with_retries can supply this function. Keep the single-attempt path
+// available to inputs that cannot be cloned.
+type Retries<I> = (u32, fn(&I) -> I);
+struct Repeat<I> {
+    input: I,
+    copy: fn(&I) -> I,
+}
+
+impl<I> Clone for Repeat<I> {
+    fn clone(&self) -> Self {
+        Self {
+            input: (self.copy)(&self.input),
+            copy: self.copy,
+        }
+    }
+}
+
+// Each submitted job keeps its settings even if the runner is reconfigured.
+struct Execution<I> {
+    runtime: Runtime,
+    timeout: Option<Duration>,
+    retries: Option<Retries<I>>,
+}
+
+impl<I> Clone for Execution<I> {
+    fn clone(&self) -> Self {
+        Self {
+            runtime: self.runtime.clone(),
+            timeout: self.timeout,
+            retries: self.retries,
+        }
+    }
+}
+
+type Launch<I, T, E> =
+    dyn Fn(&Execution<I>, Key, I) -> Result<Handle<T, E>, SubmitError> + Send + Sync;
 
 impl<T, E> Reservation<T, E> {
     async fn drive<I>(
         &self,
-        runtime: &Runtime,
+        execution: &Execution<I>,
         launch: &Launch<I, T, E>,
         input: I,
         grace: Duration,
@@ -280,7 +317,7 @@ impl<T, E> Reservation<T, E> {
         if self.registry.lock().closed || state.stop.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut task = match launch(runtime, self.key.clone(), input) {
+        let mut task = match launch(execution, self.key.clone(), input) {
             Err(SubmitError::Closed) if state.stop.is_cancelled() => return Err(Error::Cancelled),
             other => other?,
         };
@@ -301,7 +338,7 @@ impl<T, E> Reservation<T, E> {
 pub struct Runner<I, T, E> {
     config: Config,
     shared_limit: bool,
-    runtime: Runtime,
+    execution: Arc<Execution<I>>,
     launch: Arc<Launch<I, T, E>>,
     registry: Arc<Registry<T, E>>,
     executor: tokio::runtime::Handle,
@@ -311,6 +348,12 @@ impl<I, T, E> fmt::Debug for Runner<I, T, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let jobs = self.registry.lock().len;
         let mut debug = f.debug_struct("Runner");
+        debug
+            .field("attempt_timeout", &self.execution.timeout)
+            .field(
+                "max_retries",
+                &self.execution.retries.map_or(0, |(limit, _)| limit),
+            );
         if self.shared_limit {
             debug
                 .field("concurrency_limit", &"shared")
@@ -389,21 +432,38 @@ impl<I: Send + 'static, T: Send + Sync + 'static, E: Send + Sync + 'static> Runn
             )?,
         };
         let workload = Arc::new(workload);
-        let launch = Arc::new(move |rt: &Runtime, key: Key, input: I| {
+        let launch: Arc<Launch<I, T, E>> = Arc::new(move |exec, key, input| {
+            let rt = &exec.runtime;
             let workload = workload.clone();
-            rt.submit(
-                key,
-                move |ctx, input: I| {
-                    let workload = workload.clone();
-                    async move { workload.run(ctx, input).await }
-                },
-                input,
-            )
+            let run = move |ctx, input: I| {
+                let workload = workload.clone();
+                async move { workload.run(ctx, input).await }
+            };
+            let Some((limit, copy)) = exec.retries else {
+                return match exec.timeout {
+                    Some(t) => rt.submit_with_timeout(key, run, input, t),
+                    None => rt.submit(key, run, input),
+                };
+            };
+            let mut task = rt
+                .task(
+                    move |ctx, x: Repeat<I>| run(ctx, x.input),
+                    Repeat { input, copy },
+                )
+                .policy(Restart::on_failure().max_retries(limit));
+            if let Some(t) = exec.timeout {
+                task = task.timeout(t);
+            }
+            task.submit(key)
         });
         Ok(Self {
             config,
             shared_limit,
-            runtime,
+            execution: Arc::new(Execution {
+                runtime,
+                timeout: None,
+                retries: None,
+            }),
             launch,
             executor: tokio::runtime::Handle::try_current().map_err(|_| ConfigError::NoRuntime)?,
             registry: Arc::new(Registry {
@@ -419,10 +479,55 @@ impl<I: Send + 'static, T: Send + Sync + 'static, E: Send + Sync + 'static> Runn
         })
     }
 
+    /// Limits each attempt, excluding queue time, permit waits and backoff.
+    /// By default there is no timeout. Zero allows one poll. Expiry drops
+    /// the attempt future and does not guarantee external work has stopped.
+    #[must_use]
+    pub fn with_attempt_timeout(mut self, timeout: Duration) -> Self {
+        Arc::make_mut(&mut self.execution).timeout = Some(timeout);
+        self
+    }
+
+    /// Allows up to `limit` additional attempts per job, with Tenure's default
+    /// backoff. Errors, timeouts and panics are retried. Only use this for
+    /// repeatable work. The key stays reserved between attempts.
+    ///
+    /// The default is zero. With retries enabled, each attempt receives a
+    /// clone of the original input, including the first attempt.
+    ///
+    /// ```
+    /// use solti_runner::{Admission, Config, Runner};
+    /// use solti_runtime::Context;
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let worker = Runner::new(|ctx: Context, n: u32| async move {
+    ///     if ctx.attempt() < 3 { Err("offline") } else { Ok(n) }
+    /// }, Config::default())?
+    /// .with_attempt_timeout(Duration::from_secs(2))
+    /// .with_retries(2);
+    /// let job = worker.submit("key", "read", 42, Admission::Queue)?;
+    /// let done = job.wait().await?;
+    /// assert_eq!(done.attempts, 3);
+    /// assert_eq!(done.result.as_ref().ok(), Some(&42));
+    /// worker.shutdown().await;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn with_retries(mut self, limit: u32) -> Self
+    where
+        I: Clone,
+    {
+        Arc::make_mut(&mut self.execution).retries = (limit != 0).then_some((limit, I::clone));
+        self
+    }
+
     /// Routes records from subsequent jobs to the application sink.
     #[must_use]
     pub fn with_output(mut self, output: impl solti_runtime::OutputSink) -> Self {
-        self.runtime = self.runtime.clone().with_output(output);
+        let exec = Arc::make_mut(&mut self.execution);
+        exec.runtime = exec.runtime.clone().with_output(output);
         self
     }
 
@@ -492,11 +597,11 @@ impl<I: Send + 'static, T: Send + Sync + 'static, E: Send + Sync + 'static> Runn
             job: job.clone(),
             registry: self.registry.clone(),
         };
-        let runtime = self.runtime.clone();
+        let execution = self.execution.clone();
         let launch = self.launch.clone();
         let grace = self.config.grace;
         let driver = async move {
-            let result = reservation.drive(&runtime, &*launch, input, grace).await;
+            let result = reservation.drive(&execution, &*launch, input, grace).await;
             let _ = reservation.job.0.result.set(result);
         };
         #[cfg(feature = "tracing")]
@@ -533,7 +638,7 @@ impl<I: Send + 'static, T: Send + Sync + 'static, E: Send + Sync + 'static> Runn
         solti_runtime::observe::Snapshot,
         solti_runtime::observe::Events,
     ) {
-        self.runtime.supervisor().subscribe()
+        self.execution.runtime.supervisor().subscribe()
     }
 
     /// Prevents new submissions, cancels waiting and running work, and drains completions.
@@ -545,7 +650,7 @@ impl<I: Send + 'static, T: Send + Sync + 'static, E: Send + Sync + 'static> Runn
     /// reason. The reason alone cannot identify a [`Job::cancel`] call.
     pub async fn shutdown(&self) {
         self.registry.close();
-        self.runtime.shutdown(self.config.grace).await;
+        self.execution.runtime.shutdown(self.config.grace).await;
         solti_runtime::tenure::wait_isolated(self.registry.drained.cancelled()).await;
     }
 }
