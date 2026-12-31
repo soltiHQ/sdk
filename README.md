@@ -77,6 +77,10 @@ receipt on stdout includes `"failure":"application"` and the public
   bounded queues and can be lost. Read command results through the agent.
   Configure a [persistent store](crates/solti-agent/README.md#recovery) for
   recovery after restart.
+- **SQLite upgrades.** The first successful save automatically upgrades an
+  existing v1 database to v2. This can happen during agent startup. Read the
+  [migration and rollback notes](crates/solti-storage/README.md#sqlite-upgrades)
+  before deploying to an existing store.
 
 ## Choose an entry point
 

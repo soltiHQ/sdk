@@ -1,7 +1,7 @@
 //! One owner serializes admission, durable intent and receipts. The runtime
 //! owns attempts. A completion is observed exactly once via its handle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -16,7 +16,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::catalog::{Job, Resource};
 use crate::error::JobError;
-use crate::store::Record;
+use crate::store::{Changes, Record};
 use crate::{Access, CommandSummary, Receipt};
 use crate::{
     AgentError, Catalog, Checkpoint, Exit, Failure, Limits, Message, Phase, Reply, Request, Status,
@@ -120,6 +120,7 @@ pub(super) struct Controller<S> {
     runtime: Runtime,
     store: S,
     state: Checkpoint,
+    observed: BTreeSet<String>,
     commands: usize,
     resources: BTreeMap<String, Resource>,
     active: BTreeMap<String, Active>,
@@ -163,6 +164,7 @@ impl<S: Store> Controller<S> {
             runtime,
             store,
             state,
+            observed: BTreeSet::new(),
             commands,
             resources,
             active: BTreeMap::new(),
@@ -179,6 +181,20 @@ impl<S: Store> Controller<S> {
             self.store.save(&self.state).await
         })
         .await
+    }
+
+    async fn save_changes(&mut self, id: &str, evicted: Option<&str>) -> Exit {
+        let changes = Changes {
+            id,
+            evicted,
+            observed: &self.observed,
+        };
+        storage_operation("save", self.limits.storage_timeout, async {
+            self.store.save_changes(&self.state, changes).await
+        })
+        .await?;
+        self.observed.clear();
+        Ok(())
     }
 
     pub(super) async fn run(
@@ -282,7 +298,7 @@ impl<S: Store> Controller<S> {
                 Some(done) = self.completions.next(), if !self.completions.is_empty() => {
                     let id = done.0.key.as_str().to_owned();
                     if self.complete(done, *stop.borrow())? {
-                        self.save().await?;
+                        self.save_changes(&id, None).await?;
                     }
                     // Publish once per pass after durable command completion.
                     // A late completion may instead have launched a successor.
@@ -406,7 +422,7 @@ impl<S: Store> Controller<S> {
                         .ok_or(AgentError::Runtime)?;
                     record.status.phase = Phase::Stopping;
                     record.status.stop_requested = true;
-                    self.save().await?;
+                    self.save_changes(id, None).await?;
                 }
                 self.status(id)
             }
@@ -437,12 +453,15 @@ impl<S: Store> Controller<S> {
         let job = self
             .catalog
             .prepare(&request, self.limits.payload, &self.access)?;
+        let mut evicted = None;
         let evicted_input = if self.commands >= self.limits.commands {
             let state = self.state.make_mut();
             let oldest = state.completed.pop_front().ok_or(AgentError::Capacity)?;
             // Limit deferred drops to the attempt budget, even with a full queue.
-            match state.records.remove(&oldest).map(|r| r.request) {
-                Some(Request::Run { input, .. }) if self.active.len() < self.limits.attempts => {
+            let removed = state.records.remove(&oldest).ok_or(AgentError::Runtime)?;
+            evicted = Some(oldest);
+            match removed.request {
+                Request::Run { input, .. } if self.active.len() < self.limits.attempts => {
                     Some(input)
                 }
                 _ => None,
@@ -459,7 +478,7 @@ impl<S: Store> Controller<S> {
                 status: status.clone(),
             },
         );
-        self.save().await?;
+        self.save_changes(&id, evicted.as_deref()).await?;
         self.launch(id, job, evicted_input)?;
         Ok(status)
     }
@@ -487,7 +506,7 @@ impl<S: Store> Controller<S> {
                 status: status.clone(),
             },
         );
-        self.save().await?;
+        self.save_changes(&id, None).await?;
         if let Some(active) = self.active.get_mut(&id) {
             // Only the revision that actually ran can have external owners.
             if let Some(sender) = self.waiters.remove(&id) {
@@ -588,12 +607,16 @@ impl<S: Store> Controller<S> {
                 }
             } else {
                 record.status.phase = Phase::Removed;
+                self.observed.insert(id);
             }
             return Ok(false);
         }
         let command = active.revision.is_none();
         if command {
             state.completed.push_back(id);
+        } else {
+            // Observations ride along on the next durable mutation.
+            self.observed.insert(id);
         }
         let status = &mut record.status;
         status.output = None;

@@ -24,13 +24,41 @@ Loads and saves serialize filesystem work through Tokio's blocking pool.
 | Backend | On-disk format | Commit |
 | --- | --- | --- |
 | `FileStore` | `state.json` | Sync temporary file, atomic rename, sync directory |
-| `SqliteStore` | `state.sqlite3` | Single-row transaction, rollback journal and extra synchronization |
+| `SqliteStore` | `state.sqlite3` | One row per record, atomic transaction, rollback journal and extra synchronization |
 
-Both enforce a 128 MiB limit on serialized JSON. Reads check the length before
-decoding. SQLite measures the serialized size before reserving a blob, then
-streams the replacement inside one transaction. Both backends share an
-immutable snapshot with the agent and serialize the entire checkpoint on
-every save. A custom `Store` also receives the full checkpoint.
+Both enforce a 128 MiB limit on the equivalent JSON checkpoint. The SQLite
+database and rollback journal can occupy more space. The agent keeps the
+full state in memory. FileStore writes the entire snapshot on every save.
+
+## Incremental writes
+
+SQLite commits changed command and resource records, any command eviction
+and the checkpoint index in one transaction. The index includes the complete
+list of finished command IDs in completion order. Its size grows with
+retained history. Resource observations join the next save. Restoring a
+checkpoint, clean shutdown and direct `Store::save` calls rewrite all records.
+
+Existing stores only need `load` and `save`. The default `Store::save_changes`
+calls `save`. Wrappers should forward `save_changes` to preserve incremental
+writes. An incremental store must commit `Checkpoint::index()`, the records
+from `Checkpoint::records()` named by `Changes::updated()` and the deletion
+from `Changes::evicted()` atomically. Removed resources retain their revision
+as a record. Reassemble the same commit with `CheckpointIndex::with_records`.
+
+## SQLite upgrades
+
+New databases use v2. Opening or loading a v1 database preserves its format.
+The first committed save upgrades the schema and data together. Restoring
+a saved checkpoint triggers this save during `AgentBuilder::build()`, before
+the first request. A rolled-back migration leaves v1 intact. A timeout can
+still be followed by a successful commit.
+
+Older SDKs cannot open v2. Stop the agent and take an offline backup before
+upgrading. Restoring that backup loses later receipts and revisions. A command
+accepted since the backup could run again. To keep current state, stop the
+agent and use the newer SDK to load the SQLite checkpoint and save it to
+FileStore in a separate empty directory. Verify compatibility with the older
+SDK before resuming work. The FileStore JSON format is unchanged.
 
 ## Storage timeouts
 

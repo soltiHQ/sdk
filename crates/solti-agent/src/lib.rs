@@ -66,7 +66,9 @@ pub use solti_model::{
     AgentId, ApplicationCode, Capability, CommandId, Failure, Kind, ModelError, Operation, Phase,
     Request, ResourceId, Revision, Status, Version,
 };
-pub use store::{Checkpoint, Memory, Store, StoreError};
+pub use store::{
+    Changes, Checkpoint, CheckpointIndex, Memory, Record as CheckpointRecord, Store, StoreError,
+};
 
 type Reply = Result<Status, AgentError>;
 enum Message {
@@ -449,8 +451,9 @@ impl<S: Store> AgentBuilder<S> {
         self
     }
 
-    /// Sets a separate deadline for each [`Store::load`] and [`Store::save`],
-    /// including recovery and the final save. The default is 30 seconds.
+    /// Sets a separate deadline for each [`Store::load`], [`Store::save`] and
+    /// [`Store::save_changes`] call, including recovery and the final save.
+    /// The default is 30 seconds.
     /// [`Self::build`] rejects zero and durations outside the clock's range.
     ///
     /// Expiry returns [`AgentError::Storage`] with a [`TimedOut`](std::io::ErrorKind::TimedOut)

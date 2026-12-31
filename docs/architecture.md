@@ -137,12 +137,20 @@ resources supported by the current catalog enter reconciliation. An
 request and revision. Reads and redeliveries report `unsupported` until a
 newer revision supersedes it or a later startup restores its handler.
 
-The optional [FileStore](../crates/solti-storage) uses a dedicated
-directory, a single cooperating writer, a 128 MiB JSON snapshot, an atomic
-rename and filesystem sync. `SqliteStore` uses a single-row transaction
-under the same directory lock. Both store cleartext. Keep tokens outside snapshots. For larger stores
-or multiple hosts implement `Store` with the required fencing, durability and
-deadlines. The SDK provides no distributed coordination.
+The controller passes the full checkpoint and the IDs changed since the
+previous commit to `Store::save_changes`. Its default implementation calls
+`save`. Recovery and clean shutdown use `save` directly. The agent keeps
+the full state in memory.
+
+[FileStore](../crates/solti-storage) replaces the JSON snapshot with an atomic
+rename and filesystem sync. `SqliteStore` commits the affected rows, command
+eviction and the ordered list of completed IDs in one transaction. The first
+save [upgrades v1 databases](../crates/solti-storage/README.md#sqlite-upgrades)
+even during startup. Both backends use a dedicated directory, a single writer
+and a 128 MiB limit on the equivalent JSON checkpoint. Both store cleartext.
+Keep tokens outside snapshots. For larger stores or multiple hosts implement
+`Store` with the required fencing, durability and deadlines. The SDK provides
+no distributed coordination.
 
 ## Observation and delivery
 

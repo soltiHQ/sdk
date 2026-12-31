@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -9,7 +10,8 @@ use crate::{AgentError, Limits, Phase, Request, Status};
 /// A backend-specific error, preserved as the source of [`AgentError::Storage`].
 pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Single-writer, whole-state checkpoint interface.
+/// Single-writer checkpoint interface. Implement [`Store::save_changes`] only
+/// if the backend can replace individual records atomically.
 ///
 /// Operations are serialized. Save atomically and durably before returning
 /// success. Reject corruption on read. Ensure exclusive ownership across
@@ -38,6 +40,23 @@ pub trait Store: Send + Sync + 'static {
     ///
     /// Return an error if persistence cannot be confirmed.
     fn save(&self, state: &Checkpoint) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Commit the next snapshot. The default calls [`Self::save`].
+    ///
+    /// An incremental backend must atomically replace the index and the
+    /// updated records, and delete the evicted command, if present. Changes
+    /// are relative to the last successful load or save by this controller.
+    /// A wrapper can forward this method to preserve incremental writes.
+    ///
+    /// # Errors
+    /// Return an error if persistence cannot be confirmed.
+    fn save_changes(
+        &self,
+        state: &Checkpoint,
+        _changes: Changes<'_>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.save(state)
+    }
 }
 
 /// Volatile default. State only lives inside the active controller.
@@ -53,14 +72,67 @@ impl Store for Memory {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Record {
-    pub request: Request,
-    pub status: Status,
+/// IDs touched since the last commit. An updated ID may have the same value.
+#[derive(Debug, Clone, Copy)]
+pub struct Changes<'a> {
+    pub(super) id: &'a str,
+    pub(super) observed: &'a BTreeSet<String>,
+    pub(super) evicted: Option<&'a str>,
 }
 
-/// Opaque, versioned snapshot for a [Store]. Serialize and restore as a unit.
+impl Changes<'_> {
+    /// IDs to insert or replace from [`Checkpoint::records`], including
+    /// resource observations made since the previous save.
+    pub fn updated(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.id).chain(
+            self.observed
+                .iter()
+                .map(String::as_str)
+                .filter(|id| *id != self.id),
+        )
+    }
+
+    /// The completed command to delete. Removed resources remain records.
+    pub fn evicted(&self) -> Option<&str> {
+        self.evicted
+    }
+}
+
+/// Opaque schema and command completion order, stored alongside the records.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointIndex<'a> {
+    schema: u32,
+    completed: Cow<'a, VecDeque<String>>,
+}
+
+impl CheckpointIndex<'_> {
+    /// Restore the index with the full set of records from the same commit.
+    /// The agent validates the resulting checkpoint before execution.
+    pub fn with_records(self, records: BTreeMap<String, Record>) -> Checkpoint {
+        Checkpoint(Arc::new(State {
+            schema: self.schema,
+            records,
+            completed: self.completed.into_owned(),
+        }))
+    }
+}
+
+/// One opaque serializable record. It may contain sensitive inputs and outputs.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub(super) request: Request,
+    pub(super) status: Status,
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckpointRecord").finish_non_exhaustive()
+    }
+}
+
+/// Versioned snapshot for a [Store]. Persist atomically as a unit or by record.
 /// Contains desired inputs, command receipts, deduplication order and tombstones.
 /// Active execution handles are process-local and excluded.
 /// Clones share the snapshot. Keeping a clone across a later mutation
@@ -88,6 +160,19 @@ impl fmt::Debug for Checkpoint {
 }
 
 impl Checkpoint {
+    /// Schema and completion order matching [`Self::records`].
+    pub fn index(&self) -> CheckpointIndex<'_> {
+        CheckpointIndex {
+            schema: self.0.schema,
+            completed: Cow::Borrowed(&self.0.completed),
+        }
+    }
+
+    /// Stored records, keyed by command or resource ID.
+    pub fn records(&self) -> &BTreeMap<String, Record> {
+        &self.0.records
+    }
+
     pub(super) fn empty() -> Self {
         Self(Arc::new(State {
             schema: 1,

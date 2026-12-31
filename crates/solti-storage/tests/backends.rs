@@ -164,3 +164,125 @@ async fn sqlite_aborted_replacement_preserves_the_previous_snapshot() {
         serde_json::to_value(after).unwrap()
     );
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_replaces_only_changed_records_and_detects_a_missing_row() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    drop(SqliteStore::open(dir.path()).unwrap());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE writes (id TEXT);
+         CREATE TRIGGER additions AFTER INSERT ON records
+         BEGIN INSERT INTO writes VALUES (new.id); END;
+         CREATE TRIGGER updates AFTER UPDATE ON records
+         BEGIN INSERT INTO writes VALUES (new.id); END;",
+        )
+        .unwrap();
+    let mut catalog = Catalog::new();
+    catalog
+        .command(
+            "echo",
+            1,
+            |_, value: String| async move { Ok::<_, ()>(value) },
+        )
+        .unwrap();
+    let agent = Agent::builder(catalog)
+        .max_commands(2)
+        .store(SqliteStore::open(dir.path()).unwrap())
+        .build()
+        .await
+        .unwrap();
+    for id in ["old", "keep", "new"] {
+        let result = agent
+            .dispatch_and_wait(Request::Run {
+                id: id.into(),
+                operation: "echo".into(),
+                version: 1,
+                input: json!(id),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.phase, Phase::Succeeded);
+    }
+    agent.shutdown().await.unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    // Admission, completion and shutdown. Admitting and completing "new"
+    // must leave "keep" untouched.
+    let writes: u32 = conn
+        .query_row("SELECT count(*) FROM writes WHERE id='keep'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(writes, 3);
+    assert_eq!(
+        conn.execute("DELETE FROM records WHERE id='old'", [])
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.execute("DELETE FROM records WHERE id='keep'", [])
+            .unwrap(),
+        1
+    );
+    drop(conn);
+    assert!(SqliteStore::open(dir.path()).unwrap().load().await.is_err());
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_upgrade_rolls_back_and_retries_on_agent_startup() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let snapshot = serde_json::to_vec(&json!({
+        "schema": 1, "completed": [],
+        "records": {"job": {
+            "request": {"type": "run", "id": "job", "operation": "echo", "version": 1, "input": "x"},
+            "status": {"id": "job", "phase": "running"}
+        }}
+    })).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    conn.execute_batch(
+        "PRAGMA application_id = 0x534f4c54;
+         PRAGMA user_version = 1;
+         CREATE TABLE checkpoint (id INTEGER PRIMARY KEY CHECK (id = 1), payload BLOB) STRICT;
+         CREATE TRIGGER fail_upgrade AFTER UPDATE ON checkpoint
+         BEGIN SELECT RAISE(ABORT, 'migration failure'); END;",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO checkpoint VALUES (1, ?1)", [&snapshot])
+        .unwrap();
+    drop(conn);
+
+    let start = || {
+        Agent::builder(Catalog::new())
+            .store(SqliteStore::open(dir.path()).unwrap())
+            .build()
+    };
+    assert!(start().await.is_err());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let version = |db: &rusqlite::Connection| {
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(version(&conn), 1);
+    let saved: Vec<u8> = conn
+        .query_row("SELECT payload FROM checkpoint", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(saved, snapshot);
+    conn.execute_batch("DROP TRIGGER fail_upgrade").unwrap();
+    drop(conn);
+
+    let agent = start().await.unwrap();
+    assert_eq!(agent.status("job").await.unwrap().phase, Phase::Interrupted);
+    agent.shutdown().await.unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(version(&conn), 2);
+    let id: String = conn
+        .query_row("SELECT id FROM records", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(id, "job");
+}

@@ -23,7 +23,9 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-pub use solti_agent::{Checkpoint, Memory, Store, StoreError};
+pub use solti_agent::{
+    Changes, Checkpoint, CheckpointIndex, CheckpointRecord, Memory, Store, StoreError,
+};
 
 const CHECKPOINT: &str = "state.json";
 const STAGING: &str = ".solti-state.json.tmp";

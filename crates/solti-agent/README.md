@@ -125,9 +125,10 @@ Schema defaults and examples can become public through capability discovery.
 
 ## Storage timeout
 
-`Agent::builder(catalog).storage_timeout(duration)` limits each `Store::load`
-and `Store::save` separately, including recovery and the final save. The default
-is 30 seconds. The controller handles one call at a time. Slow storage
+`Agent::builder(catalog).storage_timeout(duration)` limits each call to
+`Store::load`, `Store::save` or `Store::save_changes` separately, including
+recovery and the final save. The default is 30 seconds.
+The controller handles one call at a time. Slow storage
 delays status queries and cancellation. The limit excludes synchronous
 `open()`, queueing and handler cleanup. Total shutdown time can exceed it.
 
@@ -147,6 +148,10 @@ inputs and outputs. The agent saves intent before launching work and saves
 a command's terminal status before returning it to waiters. A failed save
 closes admission. After a crash incomplete commands become `Interrupted`
 and may already have affected external state.
+
+Restoring a saved checkpoint calls `Store::save` during startup. This can
+[upgrade an existing SQLite database](../solti-storage/README.md#sqlite-upgrades)
+before the agent accepts work.
 
 Call `commands()` after startup, before accepting new commands that might evict
 recovered entries. It lists retained commands in ID order, including active
