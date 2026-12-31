@@ -132,7 +132,11 @@ async fn local_policy_guards_dedup_status_and_queued_execution() {
         .dispatch(Request::run("second", "work", 1, ()).unwrap())
         .await
         .unwrap();
+    assert_eq!(agent.commands().await.unwrap().len(), 2);
     allowed.store(false, SeqCst);
+    let visible = agent.commands().await.unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, "second");
     assert!(matches!(
         agent.dispatch(first).await,
         Err(AgentError::Unauthorized)

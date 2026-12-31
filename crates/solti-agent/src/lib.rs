@@ -69,10 +69,27 @@ pub use solti_model::{
 pub use store::{Checkpoint, Memory, Store, StoreError};
 
 type Reply = Result<Status, AgentError>;
-struct Message {
-    request: Request,
-    wait: bool,
-    reply: oneshot::Sender<Result<Receipt, AgentError>>,
+enum Message {
+    Dispatch {
+        request: Request,
+        wait: bool,
+        reply: oneshot::Sender<Result<Receipt, AgentError>>,
+    },
+    Commands(oneshot::Sender<Vec<CommandSummary>>),
+}
+
+/// Retained command metadata from [`Agent::commands`], without input or output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandSummary {
+    /// Command identity, suitable for [`Agent::status`].
+    pub id: String,
+    /// Last recorded phase.
+    pub phase: Phase,
+    /// Whether a stop request was accepted, independent of the final phase.
+    pub stop_requested: bool,
+    /// Cleanup could not be confirmed. This ID is blocked until restart.
+    /// The recorded [phase](Self::phase) can still be [`Phase::Running`].
+    pub cleanup_failed: bool,
 }
 
 enum Receipt {
@@ -156,6 +173,26 @@ impl Agent {
         self.runtime.supervisor().snapshot()
     }
 
+    /// Lists active and completed commands still retained, in ascending ID order.
+    ///
+    /// The controller checks [`Request::Status`] access for each command and
+    /// omits denied IDs. Resources are excluded. This is a point-in-time view
+    /// of retained records. Check [`CommandSummary::cleanup_failed`] before
+    /// interpreting the recorded phase.
+    /// A later [`Self::status`] can report [`AgentError::Cleanup`] or eviction.
+    ///
+    /// To discover [`Phase::Interrupted`] commands after recovery, call this
+    /// before accepting new commands that could evict them.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::Busy`] for a full inbox or the controller's
+    /// shutdown or failure error when it is closed.
+    pub async fn commands(&self) -> Result<Vec<CommandSummary>, AgentError> {
+        let (tx, rx) = oneshot::channel();
+        self.enqueue(Message::Commands(tx))?;
+        wait_isolated(rx).await.map_err(|_| self.closed())
+    }
+
     /// Enqueues one request and awaits its receipt, independently of execution.
     /// Dropping this future after enqueueing leaves the request in effect.
     ///
@@ -218,22 +255,28 @@ impl Agent {
         self.send(request, true).await
     }
 
-    async fn send(&self, request: Request, wait: bool) -> Reply {
+    fn enqueue(&self, message: Message) -> Result<(), AgentError> {
         if *self.stop.borrow() {
             return Err(self.closed());
         }
-        payload::validate(&request, self.payload_limit)?;
-        let (tx, rx) = oneshot::channel();
+        if let Message::Dispatch { request, .. } = &message {
+            payload::validate(request, self.payload_limit)?;
+        }
         self.requests
-            .try_send(Message {
-                request,
-                wait,
-                reply: tx,
-            })
+            .try_send(message)
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => AgentError::Busy,
                 mpsc::error::TrySendError::Closed(_) => self.closed(),
-            })?;
+            })
+    }
+
+    async fn send(&self, request: Request, wait: bool) -> Reply {
+        let (tx, rx) = oneshot::channel();
+        self.enqueue(Message::Dispatch {
+            request,
+            wait,
+            reply: tx,
+        })?;
         match wait_isolated(rx).await.map_err(|_| self.closed())?? {
             Receipt::Snapshot(status) => Ok(status),
             Receipt::Pending(mut done) => {

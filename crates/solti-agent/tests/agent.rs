@@ -159,6 +159,9 @@ async fn command_deduplication_conflict_and_eviction() {
     assert_eq!(count.load(SeqCst), 1);
     agent.dispatch(run("two", json!(2))).await.unwrap();
     until(&agent, "two", Phase::Succeeded).await;
+    let retained = agent.commands().await.unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].id, "two");
     assert!(matches!(
         agent.dispatch(status("one")).await,
         Err(AgentError::NotFound)
@@ -169,6 +172,67 @@ async fn command_deduplication_conflict_and_eviction() {
         Some(json!(2))
     );
     agent.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_list_active_and_completed_work_in_id_order() {
+    let mut catalog = Catalog::new();
+    let (tx, mut started) = mpsc::unbounded_channel();
+    catalog
+        .command("sum", 1, move |_: Context, n: u32| {
+            let tx = tx.clone();
+            async move {
+                if n == 0 {
+                    tx.send(()).unwrap();
+                    pending::<()>().await;
+                }
+                Ok::<_, ()>(n)
+            }
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog).build().await.unwrap();
+    assert!(agent.commands().await.unwrap().is_empty());
+    agent.dispatch_and_wait(run("z", json!(1))).await.unwrap();
+    agent.dispatch(run("a", json!(0))).await.unwrap();
+    started.recv().await.unwrap();
+    agent.dispatch(Request::cancel("a").unwrap()).await.unwrap();
+    agent.dispatch(remove(1)).await.unwrap();
+
+    let rows = agent.commands().await.unwrap();
+    assert!(rows.iter().all(|c| !c.cleanup_failed));
+    let view: Vec<_> = rows
+        .iter()
+        .map(|c| (c.id.as_str(), c.phase, c.stop_requested))
+        .collect();
+    assert_eq!(
+        view,
+        [("a", Phase::Stopping, true), ("z", Phase::Succeeded, false)]
+    );
+    agent.shutdown().await.unwrap();
+    assert!(matches!(agent.commands().await, Err(AgentError::Closed)));
+}
+
+#[tokio::test]
+async fn commands_distinguish_unconfirmed_cleanup_from_running_work() {
+    let mut catalog = Catalog::new();
+    catalog
+        .command("sum", 1, |ctx: Context, _: u32| async move {
+            let (report, _) = ctx.register_cleanup(()).unwrap().unwrap();
+            report(false);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    let agent = Agent::builder(catalog).build().await.unwrap();
+    assert!(matches!(
+        agent.dispatch_and_wait(run("a", json!(1))).await,
+        Err(AgentError::Cleanup)
+    ));
+    let rows = agent.commands().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "a");
+    assert!(rows[0].cleanup_failed);
+    assert!(matches!(agent.status("a").await, Err(AgentError::Cleanup)));
+    assert!(matches!(agent.shutdown().await, Err(AgentError::Cleanup)));
 }
 
 #[tokio::test(start_paused = true)]

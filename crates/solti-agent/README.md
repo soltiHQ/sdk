@@ -148,6 +148,28 @@ a command's terminal status before returning it to waiters. A failed save
 closes admission. After a crash incomplete commands become `Interrupted`
 and may already have affected external state.
 
+Call `commands()` after startup, before accepting new commands that might evict
+recovered entries. It lists retained commands in ID order, including active
+ones. Each entry requires permission to read that ID's status. The list excludes
+resources, inputs and outputs. It uses the same bounded inbox as `status(id)`
+and does not read the store again.
+
+```rust
+for command in agent.commands().await? {
+    if command.cleanup_failed || command.phase == Phase::Interrupted {
+        verify_external_state(&command.id).await?;
+    }
+}
+```
+
+The list shows the last recorded phase and does not pin entries. Check
+`cleanup_failed` before interpreting `Running` or `Stopping`. When cleanup
+cannot be confirmed, the flag is true and `status(id)` returns
+`AgentError::Cleanup`. The ID stays blocked for this agent's lifetime. Pending
+cleanup alone does not set the flag. After a restart the flag is false and an
+unfinished command is `Interrupted`. Verify external state in either case before
+retrying.
+
 For resources the agent restores the desired request and revision. It clears
 the previous observation and checks supported targets again with the current
 catalog's timeouts, even after a clean shutdown.

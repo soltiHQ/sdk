@@ -17,7 +17,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use crate::catalog::{Job, Resource};
 use crate::error::JobError;
 use crate::store::Record;
-use crate::{Access, Receipt};
+use crate::{Access, CommandSummary, Receipt};
 use crate::{
     AgentError, Catalog, Checkpoint, Exit, Failure, Limits, Message, Phase, Reply, Request, Status,
     Store, StoreError,
@@ -298,23 +298,64 @@ impl<S: Store> Controller<S> {
                     self.reconcile()?;
                 }
                 message = inbox.recv() => {
-                    let Some(Message { request, wait, reply: tx }) = message else { return Ok(()) };
+                    let Some(message) = message else { return Ok(()) };
                     // A ready inbox can win the select concurrently with
                     // shutdown. Check admission at the point of dispatch.
                     if *stop.borrow() { return Ok(()); }
-                    let reply = self.dispatch(request).await;
-                    if let Err(error @ (AgentError::Storage(_) | AgentError::Runtime)) = reply {
-                        let _ = tx.send(Err(error.clone()));
-                        return Err(error);
+                    match message {
+                        Message::Commands(tx) => {
+                            let _ = tx.send(self.commands());
+                        }
+                        Message::Dispatch { request, wait, reply: tx } => {
+                            let reply = self.dispatch(request).await;
+                            if let Err(error @ (AgentError::Storage(_) | AgentError::Runtime)) = reply {
+                                let _ = tx.send(Err(error.clone()));
+                                return Err(error);
+                            }
+                            let _ = tx.send(reply.map(|status| self.receipt(status, wait)));
+                        }
                     }
-                    let _ = tx.send(reply.map(|status| self.receipt(status, wait)));
                 }
             }
         }
     }
 
+    fn commands(&self) -> Vec<CommandSummary> {
+        let mut visible = Vec::new();
+        for (id, record) in &self.state.0.records {
+            if !matches!(record.request, Request::Run { .. }) {
+                continue;
+            }
+            let query = Request::Status { id: id.clone() };
+            if self.access.check(&query).is_ok()
+                && let Request::Status { id } = query
+            {
+                visible.push(CommandSummary {
+                    cleanup_failed: false,
+                    id,
+                    phase: record.status.phase,
+                    stop_requested: record.status.stop_requested,
+                });
+            }
+        }
+        // Both maps use ID order. Look up only failures in the authorized list.
+        for (id, active) in &self.active {
+            if active.control.is_none()
+                && let Ok(i) = visible.binary_search_by(|entry| entry.id.cmp(id))
+            {
+                visible[i].cleanup_failed = true;
+            }
+        }
+        visible
+    }
+
     fn status(&self, id: &str) -> Reply {
         let record = self.state.0.records.get(id).ok_or(AgentError::NotFound)?;
+        self.record_status(record)
+    }
+
+    fn record_status(&self, record: &Record) -> Reply {
+        let id = record.status.id.as_str();
         // A retained Apply without a job was unsupported at startup. Never
         // return an old observation or subscribe a waiter to a missing job.
         if let Request::Apply {
@@ -337,47 +378,43 @@ impl<S: Store> Controller<S> {
 
     async fn dispatch(&mut self, request: Request) -> Reply {
         self.access.check(&request)?;
-        let id = request.id().to_owned();
-        if self
-            .active
-            .get(&id)
-            .is_some_and(|active| active.control.is_none())
-        {
+        let id = request.id();
+        if self.active.get(id).is_some_and(|a| a.control.is_none()) {
             return Err(AgentError::Cleanup);
         }
-        let known = self.state.0.records.get(&id);
+        let known = self.state.0.records.get(id);
         if let Some(record) = known
             && record.request == request
         {
-            return self.status(&id);
+            return self.record_status(record);
         }
         match request {
-            Request::Status { .. } => self.status(&id),
+            Request::Status { .. } => self.record_status(known.ok_or(AgentError::NotFound)?),
             Request::Cancel { .. } => {
                 let old = known.ok_or(AgentError::NotFound)?;
                 if old.status.revision.is_some() {
                     return Err(AgentError::Conflict);
                 }
-                if let Some(control) = self.active.get(&id).and_then(|a| a.control.as_ref())
+                if let Some(control) = self.active.get(id).and_then(|a| a.control.as_ref())
                     && control.cancel(self.limits.grace) == CancelResult::Accepted
                 {
                     let record = self
                         .state
                         .make_mut()
                         .records
-                        .get_mut(&id)
+                        .get_mut(id)
                         .ok_or(AgentError::Runtime)?;
                     record.status.phase = Phase::Stopping;
                     record.status.stop_requested = true;
                     self.save().await?;
                 }
-                self.status(&id)
+                self.status(id)
             }
             Request::Run { .. } => {
                 if known.is_some() {
                     return Err(AgentError::Conflict);
                 }
-                self.command(id, request).await
+                self.command(id.to_owned(), request).await
             }
             Request::Apply { revision, .. } | Request::Remove { revision, .. } => {
                 if let Some(old) = known {
@@ -391,7 +428,7 @@ impl<S: Store> Controller<S> {
                 } else if self.state.0.records.len() - self.commands >= self.limits.resources {
                     return Err(AgentError::Capacity);
                 }
-                self.set_desired(id, request, revision).await
+                self.set_desired(id.to_owned(), request, revision).await
             }
         }
     }

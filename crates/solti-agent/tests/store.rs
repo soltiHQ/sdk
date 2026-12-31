@@ -123,6 +123,12 @@ async fn durable_intent_precedes_execution_and_only_desired_state_is_replayed() 
     tokio::time::timeout(Duration::from_secs(2), started.notified())
         .await
         .unwrap();
+    // Discover interrupted work even without its old handler. Exclude the resource.
+    let commands = restored.commands().await.unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].id, "run");
+    assert_eq!(commands[0].phase, Phase::Interrupted);
+    assert!(!commands[0].cleanup_failed);
     // The command handler is absent. A retained ID still resolves.
     assert_eq!(
         restored.dispatch(command()).await.unwrap().phase,
@@ -460,6 +466,7 @@ async fn full_inbox_rejects_without_waiting_for_storage() {
         agent.dispatch(status("other")).await,
         Err(AgentError::Busy)
     ));
+    assert!(matches!(agent.commands().await, Err(AgentError::Busy)));
     gate.notify_one();
     pending.await.unwrap().unwrap();
     assert_eq!(query.await.unwrap().phase, Phase::Removed);
