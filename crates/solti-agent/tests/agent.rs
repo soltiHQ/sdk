@@ -96,7 +96,7 @@ async fn validate_before_admission_and_route_exact_contracts() {
     ));
     assert!(matches!(
         agent.dispatch(run("a", json!("x"))).await,
-        Err(AgentError::InvalidInput)
+        Err(AgentError::InvalidInput(_))
     ));
     let mut unsupported = run("a", json!(2));
     if let Request::Run { version, .. } = &mut unsupported {
@@ -331,7 +331,7 @@ async fn periodic_checks_repair_drift_and_release_capacity_between_attempts() {
     ));
     assert!(matches!(
         agent.dispatch(apply(2, json!("invalid"))).await,
-        Err(AgentError::InvalidInput)
+        Err(AgentError::InvalidInput(_))
     ));
     assert_eq!(agent.dispatch(status("quota")).await.unwrap(), ready);
     agent.dispatch(run("one", Value::Null)).await.unwrap();
@@ -480,7 +480,7 @@ async fn attempt_timeout_is_local_to_one_operation_version() -> Result<(), Agent
         catalog
             .command("work", 1, work)?
             .attempt_timeout(Duration::ZERO),
-        Err(AgentError::InvalidConfig)
+        Err(AgentError::InvalidConfig(_))
     ));
     catalog.command("work", 1, work)?.attempt_timeout(SECOND)?;
     catalog

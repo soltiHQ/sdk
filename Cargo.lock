@@ -2040,6 +2040,7 @@ dependencies = [
  "fastrand",
  "rcgen",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "solti-agent",
@@ -2050,6 +2051,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]

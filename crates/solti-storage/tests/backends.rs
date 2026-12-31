@@ -78,6 +78,15 @@ async fn private_sqlite_survives_restart() {
 }
 
 #[test]
+fn competing_writer_identifies_lock_contention() {
+    let dir = tempdir().unwrap();
+    let _owner = FileStore::open(dir.path()).unwrap();
+    let e = FileStore::open(dir.path()).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(e.to_string().contains("already locked"));
+}
+
+#[test]
 fn lock_and_staging_paths_refuse_links_and_directories() {
     for name in ["state.lock", STAGING] {
         for kind in ["hardlink", "symlink", "directory"] {

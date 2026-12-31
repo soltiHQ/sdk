@@ -169,7 +169,8 @@ from one event cursor, independent of command receipt retention.
 A lagging observer resynchronizes active counts and reports a gap. Counters
 cannot reconstruct missed completions. Applications may supply a closure,
 a Prometheus collector, an OpenTelemetry meter or a pair of observers.
-The optional tracing feature emits attempt spans without payloads. The SDK
+The optional `tracing` feature emits attempt spans without payloads. With
+Podium enabled, it also reports exchange failures and recovery. The SDK
 installs no global exporter, subscriber or HTTP listener by default.
 
 A Podium session exchanges capability lists, requests and receipts. It keeps

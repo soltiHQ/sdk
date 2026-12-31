@@ -88,6 +88,24 @@ to check permissions again before execution.
   during cleanup. Inspect `stop_requested` alongside its phase. Pending passes
   cancelled by shutdown keep their desired revision for the next startup.
 
+## Local diagnostics
+
+`AgentError::code()` remains the machine-readable rejection code. Match
+`AgentError::InvalidConfig(reason)` for a limit or timer diagnostic and
+`AgentError::InvalidInput(error)` for an operation input error. These
+variants now carry data. Use `(_)` in matches that only check the category.
+
+For invalid input, `Display` and `Debug` include the registered operation and
+version. A local caller of `dispatch` or `dispatch_and_wait` can inspect
+`error.detail()` while it holds the error. Serde messages may omit the
+field path. Schema validation includes the JSON path to the failing value.
+
+Treat `detail()` as sensitive. It can contain input values or user-supplied
+keys. Keep it out of logs. The SDK omits it from the error source chain and
+tracing events. A Podium session sends `invalid_input` and discards the
+detail. It cannot be retrieved through `status()`. A decoder panic produces
+a fixed diagnostic. Application panic hooks run independently.
+
 ## Errors and cancellation
 
 By default an error becomes `Failure::Application`. To publish a stable reason,

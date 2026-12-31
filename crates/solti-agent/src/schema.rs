@@ -30,7 +30,9 @@ impl Schema {
         })
     }
 
-    pub(super) fn accepts(&self, input: &Value) -> bool {
-        self.validator.is_valid(input)
+    pub(super) fn validate(&self, input: &Value) -> Result<(), String> {
+        self.validator
+            .validate(input)
+            .map_err(|e| format!("schema violation at #{}: {}", e.instance_path(), e.masked()))
     }
 }

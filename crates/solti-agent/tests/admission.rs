@@ -213,10 +213,10 @@ async fn generated_schema_validates_before_deserializing_or_changing_revision() 
     assert!(agent.capabilities()[2].input_schema.is_none());
     let invalid = json!({"port":0});
     let cmd = Request::run("x", "check", 1, &invalid).unwrap();
-    assert!(matches!(
-        agent.dispatch(cmd).await,
-        Err(AgentError::InvalidInput)
-    ));
+    let AgentError::InvalidInput(error) = agent.dispatch(cmd).await.unwrap_err() else {
+        panic!("expected input rejection");
+    };
+    assert!(error.detail().contains("/port"));
     let ok = Request::run("x", "unchecked", 1, &invalid).unwrap();
     assert_eq!(
         agent.dispatch_and_wait(ok).await.unwrap().output,
@@ -230,7 +230,7 @@ async fn generated_schema_validates_before_deserializing_or_changing_revision() 
         agent
             .dispatch(Request::apply("r", "ensure", 1, 2, &invalid).unwrap())
             .await,
-        Err(AgentError::InvalidInput)
+        Err(AgentError::InvalidInput(_))
     ));
     assert_eq!(agent.status("r").await.unwrap(), current);
     agent.shutdown().await.unwrap();
@@ -264,4 +264,49 @@ async fn faulty_caller_cannot_bring_down_the_controller() {
     let result = agent.wait_for("one").await.unwrap();
     assert_eq!(result.decode_output::<u32>().unwrap(), Some(42));
     agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_input_keeps_sensitive_details_out_of_automatic_diagnostics() {
+    let mut catalog = Catalog::new();
+    catalog
+        .command(
+            "check",
+            2,
+            |_: Context, n: u32| async move { Ok::<_, ()>(n) },
+        )
+        .unwrap();
+    let agent = Agent::builder(catalog).build().await.unwrap();
+    let req = Request::run("a", "check", 2, "private-value").unwrap();
+    let err = agent.dispatch(req).await.unwrap_err();
+    assert_eq!(err.code(), "invalid_input");
+    assert!(err.to_string().contains("check v2"));
+    assert!(!format!("{err} {err:?}").contains("private-value"));
+    assert!(std::error::Error::source(&err).is_none());
+    let AgentError::InvalidInput(error) = err else {
+        unreachable!()
+    };
+    assert!(error.detail().contains("private-value"));
+    agent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_limits_identify_the_setting() {
+    let new = || Agent::builder(Catalog::new());
+    for (builder, name) in [
+        (new().queue_capacity(0), "queue_capacity"),
+        (new().payload_limit(0), "payload_limit"),
+        (new().storage_timeout(Duration::ZERO), "storage_timeout"),
+        (
+            new().reconcile_interval(Duration::ZERO),
+            "reconcile_interval",
+        ),
+        (new().max_commands(usize::MAX), "max_commands"),
+    ] {
+        let Err(error) = builder.build().await else {
+            panic!("accepted {name}")
+        };
+        assert_eq!(error.code(), "invalid_config");
+        assert!(error.to_string().contains(name));
+    }
 }

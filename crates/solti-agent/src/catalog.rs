@@ -12,7 +12,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use solti_runtime::{Context, Workload};
 
-use crate::error::JobError;
+use crate::error::{InputError, JobError};
 #[cfg(feature = "schema")]
 use crate::schema::Schema;
 use crate::{Access, Operation, Version};
@@ -21,7 +21,7 @@ use crate::{AgentError, Capability, Failure, Kind, Request};
 type ResultFuture = Pin<Box<dyn Future<Output = Result<Value, JobError>> + Send>>;
 type Command = Box<dyn FnOnce(Context) -> ResultFuture + Send>;
 type Repeat = Arc<dyn Fn(Context) -> ResultFuture + Send + Sync>;
-type Prepare = dyn Fn(&Value, usize) -> Result<Launch, AgentError> + Send + Sync;
+type Prepare = dyn Fn(&Value, usize) -> serde_json::Result<Launch> + Send + Sync;
 
 pub(super) enum Launch {
     Command(Command),
@@ -144,7 +144,9 @@ impl RegisteredOperation<'_> {
     pub fn attempt_timeout(mut self, duration: Duration) -> Result<(), AgentError> {
         if duration.is_zero() {
             self.0.remove();
-            return Err(AgentError::InvalidConfig);
+            return Err(AgentError::InvalidConfig(
+                "attempt_timeout must be positive",
+            ));
         }
         self.0.get_mut().timeout = Some(duration);
         Ok(())
@@ -331,7 +333,7 @@ impl Catalog {
         };
         let handler = Arc::new(handler);
         let prepare = move |raw: &Value, limit| {
-            let input = I::deserialize(raw).map_err(|_| AgentError::InvalidInput)?;
+            let input = I::deserialize(raw)?;
             Ok(bind(handler.clone(), input, limit))
         };
         Ok(RegisteredOperation(entry.insert_entry(Handler {
@@ -370,18 +372,21 @@ impl Catalog {
             .get(&(operation.clone(), *version))
             .filter(|entry| entry.kind == kind)
             .ok_or(AgentError::Unsupported)?;
+        let invalid = |detail| {
+            AgentError::InvalidInput(Arc::new(InputError {
+                operation: operation.clone(),
+                version: *version,
+                detail,
+            }))
+        };
         #[cfg(feature = "schema")]
-        if handler
-            .schema
-            .as_ref()
-            .is_some_and(|schema| !schema.accepts(input))
-        {
-            return Err(AgentError::InvalidInput);
+        if let Some(schema) = &handler.schema {
+            schema.validate(input).map_err(invalid)?;
         }
-        // Deserialize can call user code. Contain an unwinding decoder like
-        // an invalid payload, before touching the previous desired state.
+        // A decoder panic can contain arbitrary payload data.
         let launch = catch_unwind(AssertUnwindSafe(|| (handler.prepare)(input, limit)))
-            .map_err(|_| AgentError::InvalidInput)??;
+            .map_err(|_| invalid("input decoder panicked".into()))?
+            .map_err(|e| invalid(e.to_string()))?;
         Ok(Job {
             launch,
             settings: Settings {

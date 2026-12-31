@@ -36,11 +36,71 @@ pub enum HttpError {
     #[error("invalid Podium request")]
     InvalidRequest(Box<Report>),
     /// Transport interrupted before completing the message.
-    #[error("Podium connection failed")]
-    Connection,
+    #[error("Podium {0}")]
+    Connection(#[source] ConnectionError),
     /// Unsuccessful or unexpected response status.
     #[error("unexpected Podium HTTP status {0}")]
     Status(u16),
+}
+
+/// Local network diagnostics. The original HTTP error can contain a private URL.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnectionError {
+    /// The host name could not be resolved.
+    #[error("DNS resolution failed")]
+    Dns,
+    /// The HTTP client reached its deadline.
+    #[error("connection timed out")]
+    Timeout,
+    /// The peer rejected the connection.
+    #[error("connection refused")]
+    Refused,
+    /// The TLS provider reported a protocol or verification error.
+    #[error("TLS negotiation failed")]
+    Tls,
+    /// The connection broke or reading the response failed.
+    #[error("connection interrupted")]
+    Interrupted,
+    /// No more specific cause was available.
+    #[error("connection failed")]
+    Other,
+}
+
+fn connection(error: &reqwest::Error) -> ConnectionError {
+    use ConnectionError::*;
+    if error.is_timeout() {
+        return Timeout;
+    }
+    if error.is_dns() {
+        return Dns;
+    }
+    let mut cause: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if cause.is::<rustls::Error>() {
+            return Tls;
+        }
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
+            match io.kind() {
+                io::ErrorKind::ConnectionRefused => return Refused,
+                io::ErrorKind::TimedOut => return Timeout,
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof => return Interrupted,
+                _ => {}
+            }
+            // io::Error::source can skip the wrapped TLS error itself.
+            if let Some(inner) = io.get_ref() {
+                cause = inner;
+                continue;
+            }
+        }
+        let Some(next) = cause.source() else {
+            return Other;
+        };
+        cause = next;
+    }
 }
 
 /// Agent-scoped HTTPS client. Bearer tokens identify the agent.
@@ -169,7 +229,7 @@ impl Http {
             .body(body.data)
             .send()
             .await
-            .map_err(|_| HttpError::Connection)
+            .map_err(|e| HttpError::Connection(connection(&e)))
     }
 
     async fn read_delivery(&self, mut response: Response) -> Result<Delivery, HttpError> {
@@ -192,7 +252,13 @@ impl Http {
             data: Vec::new(),
             limit: self.max_bytes,
         };
-        while let Some(chunk) = response.chunk().await.map_err(|_| HttpError::Connection)? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            HttpError::Connection(if e.is_timeout() {
+                ConnectionError::Timeout
+            } else {
+                ConnectionError::Interrupted
+            })
+        })? {
             io::Write::write_all(&mut body, &chunk).map_err(|_| HttpError::TooLarge)?;
         }
         let json = std::str::from_utf8(&body.data).map_err(|_| HttpError::Decode)?;
@@ -283,14 +349,17 @@ impl Transport for Http {
     fn retry_while_serving(&self, error: &HttpError) -> bool {
         matches!(
             error,
-            HttpError::Connection | HttpError::Status(_) | HttpError::Decode | HttpError::TooLarge
+            HttpError::Connection(_)
+                | HttpError::Status(_)
+                | HttpError::Decode
+                | HttpError::TooLarge
         )
     }
 
     fn retryable(&self, error: &HttpError) -> bool {
         matches!(
             error,
-            HttpError::Connection | HttpError::Status(408 | 429 | 500..=599)
+            HttpError::Connection(_) | HttpError::Status(408 | 429 | 500..=599)
         )
     }
 }

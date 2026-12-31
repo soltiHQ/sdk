@@ -27,7 +27,7 @@ pub use session::{Config, ConfigError, Session, SessionError};
 #[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "http")]
-pub use http::{Http, HttpError};
+pub use http::{ConnectionError, Http, HttpError};
 
 /// One request leased to this agent by the control plane.
 ///

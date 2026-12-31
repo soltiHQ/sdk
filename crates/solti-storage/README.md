@@ -75,7 +75,12 @@ delay Tokio runtime shutdown.
 
 Use a dedicated existing directory owned by the effective user. Keep it and
 its ancestors under trusted control. Group and world writes are refused.
-The process holds `state.lock` exclusively. Keep that lock file in place.
+The process holds `state.lock` exclusively. Keep the lock file in place.
+If another writer holds the lock, the diagnostic identifies the conflict
+without including the directory path. Check `io::ErrorKind::WouldBlock`
+on the error from `FileStore::open`. For `SqliteStore::open`, use
+`error.downcast_ref::<std::io::Error>()` on the boxed `StoreError` first.
+
 Use separate directories for different backends. To migrate offline, stop
 the agent, load the source checkpoint, save it through the new backend and
 verify recovery before handing over the workload.

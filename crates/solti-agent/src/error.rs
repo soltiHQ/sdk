@@ -58,15 +58,40 @@ impl JobError {
     }
 }
 
+/// Local input diagnostics. Formatting only shows the registered operation and version.
+#[derive(Error)]
+#[error("invalid input for operation {operation} v{version}")]
+pub struct InputError {
+    pub(super) operation: String,
+    pub(super) version: u32,
+    pub(super) detail: String,
+}
+
+impl InputError {
+    /// Decoder message or schema validation detail for trusted local inspection.
+    /// This can contain arbitrary request values or field names. Keep it out of
+    /// reports and logs. This text stays outside the error chain because
+    /// error collectors may traverse sources automatically.
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl std::fmt::Debug for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 /// Controller, registration or admission error.
 #[derive(Clone, Debug, Error)]
 #[non_exhaustive]
 pub enum AgentError {
     /// Invalid inbox, payload, capacity or timing settings.
-    #[error("invalid agent limits")]
-    InvalidConfig,
+    #[error("invalid agent configuration: {0}")]
+    InvalidConfig(&'static str),
     /// Underlying supervisor configuration error.
-    #[error("runtime configuration failed")]
+    #[error("runtime configuration failed: {0}")]
     RuntimeConfig(#[from] solti_runtime::ConfigError),
     /// Name, version or revision failed validation.
     #[error("invalid name, version or revision")]
@@ -96,8 +121,8 @@ pub enum AgentError {
         revision: u64,
     },
     /// The registered operation could not decode the supplied input.
-    #[error("invalid input for operation")]
-    InvalidInput,
+    #[error(transparent)]
+    InvalidInput(Arc<InputError>),
     /// The JSON input exceeds the configured byte or fixed nesting limit.
     #[error("input exceeds payload limit")]
     PayloadLimit,
@@ -137,14 +162,14 @@ impl AgentError {
     /// Stable machine-readable classification, safe for remote callers.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::InvalidConfig => "invalid_config",
+            Self::InvalidConfig(_) => "invalid_config",
             Self::RuntimeConfig(_) => "runtime_config",
             Self::InvalidRequest => "invalid_request",
             Self::Unauthorized => "unauthorized",
             Self::InvalidSchema => "invalid_schema",
             Self::Duplicate => "duplicate",
             Self::Unsupported | Self::UnsupportedResource { .. } => "unsupported",
-            Self::InvalidInput => "invalid_input",
+            Self::InvalidInput(_) => "invalid_input",
             Self::PayloadLimit => "payload_limit",
             Self::Conflict => "conflict",
             Self::Stale => "stale",

@@ -295,6 +295,8 @@ impl<T: Transport> Session<T> {
             }
         };
         tokio::pin!(shutdown);
+        #[cfg(feature = "tracing")]
+        let mut last_failure = None;
         let mut retries_left = self.config.max_retries;
         let mut backoff = self.config.initial_backoff;
         loop {
@@ -303,6 +305,22 @@ impl<T: Transport> Session<T> {
                 result = &mut shutdown => return result,
                 exchange = self.exchange() => exchange,
             };
+
+            // Only the main exchange can clear a failure. An optional heartbeat
+            // during report backoff says nothing about report delivery.
+            #[cfg(feature = "tracing")]
+            match &exchange {
+                Err(error) => {
+                    let (reason, status) = diagnostic(error);
+                    if last_failure.replace((reason, status)) != Some((reason, status)) {
+                        tracing::warn!(target: "solti_podium", reason, status, "Podium exchange failed");
+                    }
+                }
+                Ok(_) if last_failure.take().is_some() => {
+                    tracing::info!(target: "solti_podium", "Podium exchange recovered");
+                }
+                Ok(_) => {}
+            }
 
             let delay = match exchange {
                 Ok(progress) => {
@@ -432,4 +450,36 @@ impl<T: Transport> Session<T> {
         self.pending = Some(Report { delivery_id, reply });
         Ok(())
     }
+}
+
+// Never format an application transport error or inspect its source chain.
+#[cfg(feature = "tracing")]
+fn diagnostic<E: 'static>(error: &SessionError<E>) -> (&'static str, Option<u16>) {
+    let reason = match error {
+        #[cfg(feature = "http")]
+        SessionError::Transport(e) => {
+            use crate::{ConnectionError::*, HttpError};
+            match (e as &dyn std::any::Any).downcast_ref::<HttpError>() {
+                Some(HttpError::Connection(cause)) => match cause {
+                    Dns => "dns",
+                    Timeout => "timeout",
+                    Refused => "refused",
+                    Tls => "tls",
+                    Interrupted => "interrupted",
+                    Other => "connection",
+                },
+                Some(HttpError::Status(status)) => return ("status", Some(*status)),
+                Some(HttpError::Decode) => "decode",
+                Some(HttpError::TooLarge) => "too_large",
+                _ => "transport",
+            }
+        }
+        #[cfg(not(feature = "http"))]
+        SessionError::Transport(_) => "transport",
+        SessionError::Timeout => "timeout",
+        SessionError::InvalidDeliveryId => "invalid_delivery_id",
+        SessionError::RegistrationUnsupported => "registration_unsupported",
+        SessionError::Agent(_) => "agent",
+    };
+    (reason, None)
 }

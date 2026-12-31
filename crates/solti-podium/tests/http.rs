@@ -6,7 +6,8 @@ use std::{future::pending, num::NonZeroUsize, sync::Arc, time::Duration};
 use serde_json::{Value, json};
 use solti_agent::{Agent, Catalog, Phase, Request};
 use solti_podium::{
-    AgentId, Config, Http, HttpError, Readiness, Registration, Session, SessionError, Transport,
+    AgentId, Config, ConnectionError, Http, HttpError, Readiness, Registration, Session,
+    SessionError, Transport,
     tls::{ClientTls, Identity},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -182,6 +183,21 @@ async fn rejects_redirects_invalid_payloads_and_oversize_even_when_chunked() {
     // Oversize requests are rejected locally before a socket is opened.
     http = http.max_bytes(NonZeroUsize::new(1).unwrap());
     assert_eq!(http.pull(&[]).await, Err(HttpError::TooLarge));
+}
+
+#[tokio::test]
+async fn interrupted_body_keeps_the_retry_policy_and_hides_private_data() {
+    let truncated =
+        response("200 OK", "private body").replace("Content-Length: 12", "Content-Length: 32");
+    let (mut http, server) = peer(vec![truncated]).await;
+    let error = http.pull(&[]).await.unwrap_err();
+    assert_eq!(error, HttpError::Connection(ConnectionError::Interrupted));
+    assert!(http.retryable(&error) && http.retry_while_serving(&error));
+    let diagnostics = format!("{error} {error:?}");
+    for private in [TOKEN, "127.0.0.1", "/agents", "private body"] {
+        assert!(!diagnostics.contains(private));
+    }
+    server.await.unwrap();
 }
 
 #[test]

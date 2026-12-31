@@ -73,6 +73,11 @@ receipt on stdout includes `"failure":"application"` and the public
   retries network and protocol failures by default while accepted work runs. A
   pending report blocks further pulls, including remote cancellation. A failed
   state save closes admission.
+- **Diagnostics.** Inspect
+  [input and configuration errors](crates/solti-agent/README.md#local-diagnostics)
+  locally. Podium rejections carry a stable code. Enable `tracing` and install a
+  subscriber for
+  [connection failures and recovery](crates/solti-podium/README.md#local-diagnostics).
 - **Output.** [Live logs](crates/solti-observe/README.md#live-output) use
   bounded queues and can be lost. Read command results through the agent.
   Configure a [persistent store](crates/solti-agent/README.md#recovery) for

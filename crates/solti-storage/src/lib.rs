@@ -101,7 +101,13 @@ impl Directory {
             ));
         }
         let lock = private_file(&path.join("state.lock"), OFlags::RDWR | OFlags::CREATE)?;
-        lock.try_lock()?;
+        lock.try_lock().map_err(|err| match err {
+            fs::TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "state directory is already locked by another writer",
+            ),
+            fs::TryLockError::Error(err) => err,
+        })?;
         // Switching backends in place could silently reset deduplication.
         match fs::symlink_metadata(path.join(other_backend)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),

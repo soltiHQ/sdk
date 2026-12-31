@@ -89,6 +89,27 @@ secret references and redact any sensitive output in the workload itself.
 reissue unacknowledged requests with the same delivery ID.
 A logical command ID or resource revision must stay bound to one payload.
 
+## Local diagnostics
+
+Match `HttpError::Connection(reason)` to inspect `ConnectionError`. DNS,
+timeouts, connection refusal, TLS errors and interrupted reads are classified
+when the underlying client exposes the cause. Otherwise the reason is
+`Other`. The SDK discards the original HTTP error because it may contain the
+URL. All connection errors retain the same retry policy. Update matches on
+`HttpError::Connection` to `HttpError::Connection(_)` if the reason is
+irrelevant. A client timeout yields `ConnectionError::Timeout`. Expiry of
+the session's own deadline yields `SessionError::Timeout`.
+
+Enable `tracing` and install a subscriber to observe `run_until` and
+`serve_until`. Each run emits a warning on the first failed exchange and
+when the reason or HTTP status changes, then an info event on recovery.
+The target is `solti_podium`. Events contain only a local reason and optional
+HTTP status. An extra heartbeat during report backoff cannot signal recovery.
+Custom transport errors are classified as `transport` without formatting.
+These diagnostics do not enter reports or heartbeats. Filter the subscriber
+to SDK targets when addresses must stay private. Other crates can log host
+names and ports at debug or trace level.
+
 ## Reliability and limits
 
 - Request redelivery depends on the transport protocol. Every server must

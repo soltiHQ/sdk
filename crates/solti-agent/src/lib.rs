@@ -61,7 +61,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use access::Access;
 pub use access::Authorizer;
 pub use catalog::{Catalog, RegisteredOperation};
-pub use error::{AgentError, HandlerError};
+pub use error::{AgentError, HandlerError, InputError};
 pub use solti_model::{
     AgentId, ApplicationCode, Capability, CommandId, Failure, Kind, ModelError, Operation, Phase,
     Request, ResourceId, Revision, Status, Version,
@@ -483,23 +483,31 @@ impl<S: Store> AgentBuilder<S> {
     /// a denied saved target or invalid input for a registered resource.
     pub async fn build(self) -> Result<Agent, AgentError> {
         let limits = &self.limits;
-        let keys = limits
-            .commands
-            .checked_add(limits.resources)
-            .ok_or(AgentError::InvalidConfig)?;
-        if limits.payload == 0
-            || limits.interval.is_zero()
-            || limits.storage_timeout.is_zero()
-            || tokio::time::Instant::now()
-                .checked_add(limits.storage_timeout)
-                .is_none()
-            || limits.queue == 0
-            || limits.queue > Semaphore::MAX_PERMITS
-            || tokio::time::Instant::now()
-                .checked_add(limits.interval)
-                .is_none()
-        {
-            return Err(AgentError::InvalidConfig);
+        let keys =
+            limits
+                .commands
+                .checked_add(limits.resources)
+                .ok_or(AgentError::InvalidConfig(
+                    "max_commands + max_resources overflows usize",
+                ))?;
+        if limits.payload == 0 {
+            return Err(AgentError::InvalidConfig("payload_limit must be positive"));
+        }
+        if limits.queue == 0 || limits.queue > Semaphore::MAX_PERMITS {
+            return Err(AgentError::InvalidConfig(
+                "queue_capacity must be between 1 and Semaphore::MAX_PERMITS",
+            ));
+        }
+        let now = tokio::time::Instant::now();
+        if limits.interval.is_zero() || now.checked_add(limits.interval).is_none() {
+            return Err(AgentError::InvalidConfig(
+                "reconcile_interval must be positive and fit the timer",
+            ));
+        }
+        if limits.storage_timeout.is_zero() || now.checked_add(limits.storage_timeout).is_none() {
+            return Err(AgentError::InvalidConfig(
+                "storage_timeout must be positive and fit the timer",
+            ));
         }
         let runtime = Runtime::with_config(
             Config::default()
