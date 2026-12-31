@@ -86,6 +86,19 @@ impl Default for Policy {
     }
 }
 
+impl Policy {
+    // Borrow each literal once per run and share the searchers across both pipes.
+    fn finders(&self) -> Vec<memmem::Finder<'_>> {
+        if self.private {
+            return Vec::new();
+        }
+        self.secrets
+            .iter()
+            .map(|secret| memmem::Finder::new(secret.as_slice()))
+            .collect()
+    }
+}
+
 /// One buffer per stream. Hold a whole line before inspecting it so a token
 /// split across two reads can't escape. Never emit a prefix on overflow.
 #[derive(Default)]
@@ -110,11 +123,13 @@ impl Lines {
         }
     }
 
+    #[inline(always)]
     fn finish(
         &mut self,
         stream: Stream,
         newline: bool,
         policy: &Policy,
+        finders: &[memmem::Finder<'_>],
         inspect: &mut impl FnMut(Stream, &[u8]),
         emit: &mut impl FnMut(Stream, &[u8]),
     ) {
@@ -131,10 +146,9 @@ impl Lines {
             self.pending.clear();
             return;
         }
-        let line = if policy
-            .secrets
+        let line = if finders
             .iter()
-            .any(|s| memmem::find(&self.pending, s).is_some())
+            .any(|finder| finder.find(&self.pending).is_some())
         {
             b"[REDACTED]".as_slice()
         } else {
@@ -161,17 +175,18 @@ impl Lines {
         stream: Stream,
         bytes: &[u8],
         policy: &Policy,
+        finders: &[memmem::Finder<'_>],
         inspect: &mut impl FnMut(Stream, &[u8]),
         emit: &mut impl FnMut(Stream, &[u8]),
     ) {
         if bytes.is_empty() {
-            self.finish(stream, false, policy, inspect, emit);
+            self.finish(stream, false, policy, finders, inspect, emit);
             return;
         }
         let mut start = 0;
         for end in memchr_iter(b'\n', bytes) {
             self.append(&bytes[start..end], policy.line_limit);
-            self.finish(stream, true, policy, inspect, emit);
+            self.finish(stream, true, policy, finders, inspect, emit);
             start = end + 1;
         }
         self.append(&bytes[start..], policy.line_limit);
@@ -207,13 +222,14 @@ pub(super) fn replay(
     stderr: &[u8],
     mut emit: impl FnMut(Stream, &[u8]),
 ) -> Output {
+    let finders = policy.finders();
     let mut capture = Capture::default();
     for (lines, stream, data) in [
         (&mut capture.out, Stream::Stdout, stdout),
         (&mut capture.err, Stream::Stderr, stderr),
     ] {
         for chunk in [data, &[]] {
-            lines.feed(stream, chunk, policy, &mut |_, _| {}, &mut emit);
+            lines.feed(stream, chunk, policy, &finders, &mut |_, _| {}, &mut emit);
         }
     }
     capture.finish(status)
@@ -226,6 +242,7 @@ pub(super) async fn drain(
     mut inspect: impl FnMut(Stream, &[u8]),
     mut emit: impl FnMut(Stream, &[u8]),
 ) -> io::Result<Capture> {
+    let finders = policy.finders();
     let mut capture = Capture::default();
     let mut out = Box::new([0; 8192]);
     let mut err = Box::new([0; 8192]);
@@ -236,12 +253,12 @@ pub(super) async fn drain(
             read = stdout.read(&mut *out), if out_open => {
                 let n = read?;
                 out_open = n != 0;
-                capture.out.feed(Stream::Stdout, &out[..n], policy, &mut inspect, &mut emit);
+                capture.out.feed(Stream::Stdout, &out[..n], policy, &finders, &mut inspect, &mut emit);
             },
             read = stderr.read(&mut *err), if err_open => {
                 let n = read?;
                 err_open = n != 0;
-                capture.err.feed(Stream::Stderr, &err[..n], policy, &mut inspect, &mut emit);
+                capture.err.feed(Stream::Stderr, &err[..n], policy, &finders, &mut inspect, &mut emit);
             }
         }
     }
@@ -256,21 +273,35 @@ mod tests {
     fn every_split_hides_secrets_and_discards_overflow() {
         let policy = Policy {
             line_limit: 10,
-            secrets: vec![Zeroizing::new(b"token".to_vec())],
+            secrets: vec![
+                Zeroizing::new(b"key".to_vec()),
+                Zeroizing::new(b"token".to_vec()),
+            ],
             ..Policy::default()
         };
-        let bytes = b"\xFFtoken\nlonglongtoken\n\nlast";
+        let finders = policy.finders();
+        let bytes = b"\xFFtoken\nlonglongtoken\nkey\n\nlast";
         for split in 1..bytes.len() {
             let mut state = Lines::default();
             let mut seen = Vec::new();
             {
                 let mut emit = |_: Stream, bytes: &[u8]| seen.push(bytes.to_vec());
                 for chunk in [&bytes[..split], &bytes[split..], &[]] {
-                    state.feed(Stream::Stderr, chunk, &policy, &mut |_, _| {}, &mut emit);
+                    state.feed(
+                        Stream::Stderr,
+                        chunk,
+                        &policy,
+                        &finders,
+                        &mut |_, _| {},
+                        &mut emit,
+                    );
                 }
             }
-            assert_eq!(seen, [b"[REDACTED]".as_slice(), b"", b"last"]);
-            assert_eq!(state.captured, b"[REDACTED]\n\nlast");
+            assert_eq!(
+                seen,
+                [b"[REDACTED]".as_slice(), b"[REDACTED]", b"", b"last"]
+            );
+            assert_eq!(state.captured, b"[REDACTED]\n[REDACTED]\n\nlast");
             assert_eq!(state.oversized_lines, 1);
         }
     }
