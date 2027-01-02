@@ -16,7 +16,7 @@ vars:
 
 tasks:
   ci:
-    desc: Verify the SDK and its consumers
+    desc: Verify the SDK
     cmds:
       - task: ci/markdown/fmt
       - task: ci/rust/fmt
@@ -29,8 +29,6 @@ tasks:
     desc: Check Rust formatting
     cmds:
       - task: rust:fmt
-      - task: rust:fmt
-        vars: { FMT_ARGS: '--manifest-path examples/consumer/Cargo.toml --all' }
 
   ci/rust/lint:
     desc: Run Clippy with warnings denied
@@ -74,11 +72,10 @@ tasks:
         vars: { AUDIT_ARGS: '-D warnings' }
 
   ci/sdk:
-    desc: Check the feature matrix, examples, consumers and package contents
+    desc: Check the feature matrix, examples and package contents
     cmds:
       - task: ci/check
       - task: ci/build
-      - task: ci/consumer
       - task: ci/package
 
   ci/check:
@@ -121,17 +118,6 @@ tasks:
     cmds:
       - task: rust:build
         vars: { CRATE: solti, BUILD_ARGS: '--locked --all-features --examples' }
-
-  ci/consumer:
-    desc: Run a separate Cargo workspace through the public facade
-    cmds:
-      - task: rust:lint
-        vars: { LINT_ARGS: '--locked --workspace --all-targets --manifest-path examples/consumer/Cargo.toml -- -D warnings' }
-      - task: rust:test
-        vars: { TEST_ARGS: '--locked --manifest-path examples/consumer/Cargo.toml' }
-      - for: [documents, inventory, solti-consumer]
-        task: rust:exec
-        vars: { CMD: 'cargo run --locked --manifest-path examples/consumer/Cargo.toml -p {{.ITEM}}' }
 
   ci/package:
     desc: Inspect package contents across the workspace

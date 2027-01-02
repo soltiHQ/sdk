@@ -18,7 +18,6 @@ cargo run --locked -p solti --example local
 cargo run --locked -p solti --features process --example probe
 cargo run --locked -p solti --features agent --example agent
 cargo run --locked -p solti --features agent,tracing --example agent_errors
-task ci/consumer
 ```
 
 For local development, point your application at the facade. Once version
@@ -91,13 +90,7 @@ receipt on stdout includes `"failure":"application"` and the public
 
 Use `solti-runtime` directly for a worker that needs only Tenure and typed
 workloads. The `solti` facade also exposes `observe` and `metrics` even with
-`default-features = false`. The [three independent consumers](examples/consumer)
-use a separate Cargo workspace. Run `task ci/consumer` to build each application
-with its own features. [Documents](examples/consumer/documents/src/main.rs) uses
-the runtime alone. [Inventory](examples/consumer/inventory/src/main.rs) uses a
-locally registered command and a typed receipt.
-[Probe](examples/consumer/src/main.rs) schedules an inline two-step check with a
-shared cancellation context.
+`default-features = false`.
 
 | Crate | Facade feature | Public API |
 | -- | -- | -- |
@@ -170,9 +163,9 @@ Use Task 3.53.1 or newer, Git, Docker and jq. The first run downloads the
 
 `task ci` runs the Markdown and Rust formatters in check mode, Clippy, tests
 with and without optional features, API documentation, and the SDK checks.
-`task ci/sdk` runs the isolated feature builds, examples, external consumers and
-package listing. HTTPS tests bind a temporary loopback port. Process tests run
-Unix commands inside the container. No Podium server or external credentials are
+`task ci/sdk` checks individual features, builds examples and lists package
+contents. HTTPS tests bind a temporary loopback port. Process tests run Unix
+commands inside the container. No Podium server or external credentials are
 required. Run `task ci/rust/audit` separately to check dependencies against the
 RustSec advisory database.
 
