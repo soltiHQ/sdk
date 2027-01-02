@@ -47,7 +47,7 @@ solti-runtime = { version = "0.1.0", path = "crates/solti-runtime" }
 solti-process = { version = "0.1.0", path = "crates/solti-process" }
 solti-agent = { version = "0.1.0", path = "crates/solti-agent" }
 solti-podium = { version = "0.1.0", path = "crates/solti-podium" }
-tenure = "0.0.5"
+tenure = "0.0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"

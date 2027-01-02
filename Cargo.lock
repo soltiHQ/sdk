@@ -2285,11 +2285,12 @@ dependencies = [
 
 [[package]]
 name = "tenure"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7fa7a3fc8e226fe91c1822afb96c03546a54027adcd0759709f039f34a1c340"
+checksum = "2818fe1e49b294e8fc5c595751fc60dcbb26840aee937330df8025cdfdd3505c"
 dependencies = [
  "fastrand",
+ "pin-project-lite",
  "thiserror",
  "tokio",
 ]

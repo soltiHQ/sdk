@@ -10,7 +10,7 @@ migration.
 
 ## Start locally
 
-Cargo downloads [Tenure 0.0.5](https://crates.io/crates/tenure/0.0.5) from
+Cargo downloads [Tenure 0.0.6](https://crates.io/crates/tenure/0.0.6) from
 crates.io. The optional Unix adapters target macOS and Linux.
 
 ```sh
