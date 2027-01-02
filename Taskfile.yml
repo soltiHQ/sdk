@@ -1,294 +1,151 @@
-version: '3'
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: '3.53.1'
 
 includes:
-  docs:
-    taskfile: https://raw.githubusercontent.com/soltiHQ/actions/v1/taskfiles/docs/Taskfile.yml
   rust:
-    taskfile: https://raw.githubusercontent.com/soltiHQ/actions/v1/taskfiles/rust/Taskfile.yml
-  helpers:
-    taskfile: https://raw.githubusercontent.com/soltiHQ/actions/v1/taskfiles/helpers/Taskfile.yml
+    # v0.1.0
+    taskfile: https://raw.githubusercontent.com/mr-chelyshkin/tasks/3aa8c569bdc71b41fa50fc33f66e2ef1317813ed/taskfiles/rust/Taskfile.yml
+    internal: true
+  markdown:
+    # v0.1.0
+    taskfile: https://raw.githubusercontent.com/mr-chelyshkin/tasks/3aa8c569bdc71b41fa50fc33f66e2ef1317813ed/taskfiles/markdown/Taskfile.yml
+    internal: true
 
 vars:
-  proto_repo: https://github.com/soltiHQ/proto.git
-  proto_ref: v0.3.0
-  docs_version:
-    sh: sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' Cargo.toml | head -n 1
-  publish_crates:
-    sh: grep -vE '^\s*(#|$)' .github/crates.txt
+  markdown_paths: README.md
 
 tasks:
   ci:
-    desc: List the repository CI tasks.
+    desc: Verify the SDK
     cmds:
-      - task -l | grep "ci/"
+      - task: ci/markdown/fmt
+      - task: ci/rust/fmt
+      - task: ci/rust/lint
+      - task: ci/rust/test
+      - task: ci/rust/docs
+      - task: ci/sdk
 
-  proto/vendor:
-    desc: Re-vendor .proto from soltiHQ/proto.
-    silent: true
-    cmds:
-      - task: helpers:proto/vendor
-        vars:
-          proto_repo: '{{.proto_repo}}'
-          proto_ref: '{{.proto_ref}}'
-          MAPPINGS: |
-            solti/task crates/solti-control/proto/solti/task
-            solti/agent crates/solti-control/proto/solti/agent
-
-  ci/fmt:
-    desc: Run 'cargo fmt --check'.
+  ci/rust/fmt:
+    desc: Check Rust formatting
     cmds:
       - task: rust:fmt
 
-  ci/check:
-    desc: Run 'cargo check' on the declared MSRV.
-    deps: [proto/vendor]
+  ci/rust/lint:
+    desc: Run Clippy with warnings denied
     cmds:
-      - task: rust:check
-        vars: { CHECK_ARGS: '--workspace --all-targets --all-features --locked' }
-      - task: rust:check
-        vars: { CHECK_ARGS: '--workspace --all-targets --no-default-features --locked' }
+      - for: [--no-default-features, --all-features]
+        task: rust:lint
+        vars: { LINT_ARGS: '--workspace --locked --all-targets {{.ITEM}} -- -D warnings' }
 
-  ci/clippy:
-    desc: "Run 'cargo clippy' for one workspace or package feature set. FEATURE = none|all|<features> (default: all)."
-    deps: [proto/vendor]
-    vars:
-      CRATE: '{{.CRATE | default ""}}'
-      FEATURE: '{{.FEATURE | default "all"}}'
-      PACKAGE_FLAGS: '{{if .CRATE}}-p {{.CRATE}}{{else}}--workspace{{end}}'
-      FEATURE_FLAGS:
-        sh: |
-          case "{{.FEATURE}}" in
-            none) echo '--no-default-features' ;;
-            all)  echo '--all-features' ;;
-            *)    echo "--no-default-features --features {{.FEATURE}}" ;;
-          esac
+  ci/rust/test:
+    desc: Run unit, documentation and integration tests
     cmds:
-      - task: rust:clippy
-        vars: { CLIPPY_ARGS: '{{.PACKAGE_FLAGS}} --all-targets {{.FEATURE_FLAGS}} --locked -- -D warnings' }
-
-  ci/test:
-    desc: Run workspace tests with all features and without default features.
-    deps: [proto/vendor]
-    cmds:
-      - task: rust:test
-        vars: { TEST_ARGS: '--workspace --all-features --locked' }
-      - task: rust:test
-        vars: { TEST_ARGS: '--workspace --no-default-features --locked' }
-
-  test/crate:
-    desc: "Development check: cargo test for one package."
-    deps: [proto/vendor]
-    requires:
-      vars: [ CRATE ]
-    vars:
-      FEATURE: '{{.FEATURE | default "all"}}'
-      ARGS: '{{.ARGS | default ""}}'
-      FEATURE_FLAGS:
-        sh: |
-          case "{{.FEATURE}}" in
-            none) echo '--no-default-features' ;;
-            all)  echo '--all-features' ;;
-            *)    echo "--no-default-features --features {{.FEATURE}}" ;;
-          esac
-    cmds:
-      - task: rust:test
-        vars: { TEST_ARGS: '-p {{.CRATE}} {{.FEATURE_FLAGS}} --locked {{.ARGS}}' }
+      - task: ci/test/unit
+      - task: ci/test/integration
 
   ci/test/unit:
-    desc: Run unit tests and doctests in both workspace feature configurations.
-    deps: [proto/vendor]
     cmds:
-      - task: rust:test
-        vars: { TEST_ARGS: '--workspace --lib --all-features --locked' }
-      - task: rust:test
-        vars: { TEST_ARGS: '--workspace --exclude solti-docs-tests --doc --all-features --locked' }
-      - task: rust:test
-        vars: { TEST_ARGS: '--workspace --lib --no-default-features --locked' }
-      - task: rust:test
-        vars: { TEST_ARGS: '--workspace --exclude solti-docs-tests --doc --no-default-features --locked' }
-      - task: rust:test
-        vars: { TEST_ARGS: '-p solti-docs-tests --doc --features guides --locked' }
+      - for: [--no-default-features, --all-features]
+        task: rust:test
+        vars: { TEST_ARGS: '--workspace --locked --lib {{.ITEM}}' }
+      - for: [--no-default-features, --all-features]
+        task: rust:test
+        vars: { TEST_ARGS: '--workspace --locked --doc {{.ITEM}}' }
 
   ci/test/integration:
-    desc: Run integration tests in both workspace feature configurations.
-    deps: [proto/vendor]
     cmds:
-      - task: rust:test
-        vars: { TEST_ARGS: '--workspace --tests --all-features --locked' }
-      - task: rust:test
-        vars: { TEST_ARGS: '--workspace --tests --no-default-features --locked' }
+      - for: [--no-default-features, --all-features]
+        task: rust:test
+        vars: { TEST_ARGS: '--workspace --locked --tests {{.ITEM}}' }
 
-  ci/audit:
-    desc: Run 'cargo audit'.
+  ci/rust/docs:
+    desc: Check API documentation
+    cmds:
+      - for: [--no-default-features, --all-features]
+        task: rust:docs
+        vars: { DOCS_ARGS: '--workspace --locked --no-deps --document-private-items {{.ITEM}}' }
+
+  ci/rust/audit:
+    desc: Check the lockfile against RustSec
     cmds:
       - task: rust:audit
+        vars: { AUDIT_ARGS: '-D warnings' }
 
-  ci/bench-check:
-    desc: Compile every release-mode benchmark without running it.
-    deps: [proto/vendor]
+  ci/sdk:
+    desc: Check the feature matrix, examples and package contents
     cmds:
-      - cmd: cargo bench --workspace --all-features --no-run --locked
+      - task: ci/check
+      - task: ci/build
+      - task: ci/package
+
+  ci/check:
+    desc: Check crate order and build each crate and facade feature in isolation
+    cmds:
+      - task: rust:exec
+        vars:
+          CMD: sh -ec 'cargo metadata --locked --no-deps --format-version 1 > .cache/sdk-metadata.json'
+      - |
+        set -eu
+        metadata=.cache/sdk-metadata.json
+        order=$(grep -vE '^[[:space:]]*(#|$)' .github/crates.txt)
+        test "$(jq -r '.packages[].name' "$metadata" | sort)" = "$(printf '%s\n' "$order" | sort)"
+        jq -r --arg order "$order" '
+          ($order | split("\n")) as $crates
+          | .packages[] as $pkg
+          | $pkg.dependencies[] | select(.path) | .name as $dep
+          | select(($crates | index($dep)) >= ($crates | index($pkg.name)))
+          | error("\($dep) must precede \($pkg.name) in .github/crates.txt")
+        ' "$metadata"
+        jq -r '.packages[] | select(.name == "solti") | .features | keys[] | select(. != "default")' "$metadata" > .cache/sdk-features
+      - for: [--no-default-features, --all-features]
+        task: rust:check
+        vars: { CHECK_ARGS: '--workspace --locked --all-targets {{.ITEM}}' }
+      - task: rust:exec
+        vars:
+          CMD: |
+            sh -eu -c '
+              for crate in $(grep "^solti" .github/crates.txt); do
+                cargo check --locked -p "$crate" --all-targets --no-default-features
+                cargo check --locked -p "$crate" --all-targets --all-features
+              done
+              while read -r feature; do
+                cargo check --locked -p solti --all-targets --no-default-features --features "$feature"
+              done < .cache/sdk-features
+            '
 
   ci/build:
-    desc: Build all examples for a package. Pass CRATE.
-    deps: [proto/vendor]
-    requires:
-      vars: [ CRATE ]
+    desc: Build examples
     cmds:
       - task: rust:build
-        vars:
-          CRATE: '{{.CRATE}}'
-          BUILD_ARGS: '--examples --all-features --locked'
+        vars: { CRATE: solti, BUILD_ARGS: '--locked --all-features --examples' }
 
   ci/package:
-    desc: Check the published file set for every workspace crate.
-    deps: [proto/vendor]
+    desc: Inspect package contents across the workspace
     cmds:
-      - for:
-          var: publish_crates
-        task: rust:package-list
-        vars:
-          CRATE: '{{.ITEM}}'
-          PACKAGE_ARGS: '--allow-dirty --locked'
+      - task: rust:package/list
+        vars: { CRATE: '*', PACKAGE_LIST_ARGS: '--locked --allow-dirty' }
 
   ci/publish/dry-run:
-    desc: Verify publishable workspace crates as one coordinated dry run.
-    deps: [proto/vendor]
+    desc: Verify all SDK crates together without uploading
     cmds:
-      - task: rust:_cargo/tool
-        vars:
-          CMD: 'publish --workspace --dry-run --all-features --allow-dirty --locked'
+      - task: rust:publish/dry-run
+        vars: { CRATE: '*', PUBLISH_DRY_RUN_ARGS: '--all-features --locked --allow-dirty' }
 
-  ci/docs:
-    desc: Validate API docs and the SDK user guide.
-    deps: [proto/vendor]
-    env:
-      RUSTDOCFLAGS: '-D warnings'
+  ci/markdown/fmt:
+    desc: Check Markdown formatting
     cmds:
-      - task: rust:doc/build
-        vars: { DOC_ARGS: '--workspace --locked --no-deps --no-default-features --document-private-items' }
-      - task: rust:doc/build
-        vars: { DOC_ARGS: '--workspace --locked --no-deps --all-features --document-private-items' }
-      - for:
-          var: publish_crates
-        task: rust:doc/build-nightly
+      - task: markdown:fmt
         vars:
-          CRATE: '{{.ITEM}}'
-          DOCS_ARGS: '--all-features --locked'
-      - task: docs:validate
-        vars:
-          VERSION: '{{.docs_version}}'
-          PRODUCT: sdk
-          TITLE: Solti SDK
-          REPOSITORY: https://github.com/soltiHQ/sdk
-          VERSION_PROVIDER: cargo
-          VERSION_PACKAGE: solti
-          REFERENCE_LABEL: API reference
-          REFERENCE_URL: https://docs.rs/solti/{version}/solti/
-          CARGO_SNIPPET_SOURCES: README.md docs/installation.md docs/quick-start.md crates/solti/README.md
-          LINK_SOURCES: >-
-            docs README.md
-            crates/solti/README.md crates/solti/src/lib.rs
-            crates/solti-chain/README.md crates/solti-chain/src/lib.rs
-            crates/solti-cron/README.md crates/solti-cron/src/lib.rs
-            crates/solti-control/README.md crates/solti-control/src/lib.rs
-            crates/solti-core/README.md crates/solti-core/ARCHITECTURE.md crates/solti-core/src/lib.rs
-            crates/solti-exec/README.md crates/solti-exec/ARCHITECTURE.md crates/solti-exec/src/lib.rs
-            crates/solti-model/README.md crates/solti-model/ARCHITECTURE.md crates/solti-model/src/lib.rs
-            crates/solti-observe/README.md crates/solti-observe/src/lib.rs
-            crates/solti-prometheus/README.md crates/solti-prometheus/src/lib.rs
-            crates/solti-runner/README.md crates/solti-runner/src/lib.rs
-            crates/solti-tls/README.md crates/solti-tls/src/lib.rs
-      - cmd: |
-          set -eu
-          source=docs/installation.md
-          expected=$(sed -nE 's/^compatibility_line:[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p' docs/site.yml)
-          if [ -z "$expected" ]; then
-            echo "::error file=docs/site.yml::cannot resolve compatibility_line"
-            exit 1
-          fi
-          awk -v expected="$expected" -v source="$source" '
-            BEGIN {
-              single_quote = sprintf("%c", 39)
-              while ((getline crate < ".github/crates.txt") > 0) {
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", crate)
-                if (crate != "" && crate !~ /^#/) published[crate] = 1
-              }
-              close(".github/crates.txt")
-            }
-            /^[[:space:]]*solti-[a-z0-9-]+[[:space:]]*=/ {
-              seen++
-              name = $0
-              sub(/^[[:space:]]*/, "", name)
-              sub(/[[:space:]]*=.*$/, "", name)
-              if (!(name in published)) {
-                printf "::error file=%s,line=%d::documented component %s is not publishable\n", source, FNR, name
-                failed = 1
-                next
-              }
+          FMT_ARGS: '{{.markdown_paths}}'
 
-              raw = $0
-              sub(/^[^=]*=[[:space:]]*/, "", raw)
-              if (raw ~ /^\{/) {
-                if (raw !~ /version[[:space:]]*=/) {
-                  printf "::error file=%s,line=%d::%s must declare a version on the same line\n", source, FNR, name
-                  failed = 1
-                  next
-                }
-                sub(/^.*version[[:space:]]*=[[:space:]]*/, "", raw)
-              }
-
-              quote = substr(raw, 1, 1)
-              if (quote != "\"" && quote != single_quote) {
-                printf "::error file=%s,line=%d::%s must use a quoted version\n", source, FNR, name
-                failed = 1
-                next
-              }
-              raw = substr(raw, 2)
-              closing = index(raw, quote)
-              if (closing == 0) {
-                printf "::error file=%s,line=%d::%s has an unterminated version\n", source, FNR, name
-                failed = 1
-                next
-              }
-              declared = substr(raw, 1, closing - 1)
-              if (declared != expected) {
-                printf "::error file=%s,line=%d::%s version %s must equal compatibility line %s\n", source, FNR, name, declared, expected
-                failed = 1
-              }
-            }
-            END {
-              if (seen == 0) {
-                printf "::error file=%s::no public component install snippets found\n", source
-                failed = 1
-              }
-              if (!failed) printf "validated public component snippets for compatibility line %s\n", expected
-              exit failed
-            }
-          ' "$source"
-      - task: docs:links/external
-        vars:
-          LINK_SOURCES: >-
-            docs README.md
-            crates/solti/README.md crates/solti/src/lib.rs
-            crates/solti-chain/README.md crates/solti-chain/src/lib.rs
-            crates/solti-cron/README.md crates/solti-cron/src/lib.rs
-            crates/solti-control/README.md crates/solti-control/src/lib.rs
-            crates/solti-core/README.md crates/solti-core/ARCHITECTURE.md crates/solti-core/src/lib.rs
-            crates/solti-exec/README.md crates/solti-exec/ARCHITECTURE.md crates/solti-exec/src/lib.rs
-            crates/solti-model/README.md crates/solti-model/ARCHITECTURE.md crates/solti-model/src/lib.rs
-            crates/solti-observe/README.md crates/solti-observe/src/lib.rs
-            crates/solti-prometheus/README.md crates/solti-prometheus/src/lib.rs
-            crates/solti-runner/README.md crates/solti-runner/src/lib.rs
-            crates/solti-tls/README.md crates/solti-tls/src/lib.rs
-      - task: rust:test
-        vars: { TEST_ARGS: '--workspace --exclude solti-docs-tests --doc --all-features --locked' }
-      - task: rust:test
-        vars: { TEST_ARGS: '--workspace --exclude solti-docs-tests --doc --no-default-features --locked' }
-      - task: rust:test
-        vars: { TEST_ARGS: '-p solti-docs-tests --doc --features guides --locked' }
-
-  rust:
-    desc: List the repository Rust tasks.
+  rust/fmt/fix:
+    desc: Fix format Rust sources
     cmds:
-      - task -l | grep "rust:"
+      - task: rust:fmt/fix
+
+  markdown/fix:
+    desc: Fix format Markdown sources
+    cmds:
+      - task: markdown:fmt/fix
+        vars:
+          FMT_ARGS: '{{.markdown_paths}}'

@@ -1,0 +1,32 @@
+[package]
+name = "solti-cli"
+description = "Common agent commands, configuration and shutdown signals"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["commands"]
+commands = ["dep:clap", "dep:serde", "dep:serde_json", "dep:rustix"]
+
+[dependencies]
+clap = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["signal"] }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"], optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "startup"
+required-features = ["commands"]

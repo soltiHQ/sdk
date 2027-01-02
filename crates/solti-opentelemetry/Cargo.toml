@@ -1,0 +1,22 @@
+[package]
+name = "solti-opentelemetry"
+description = "OpenTelemetry instruments for Solti"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solti-observe.workspace = true
+opentelemetry = { version = "0.31", default-features = false, features = ["metrics"] }
+
+[dev-dependencies]
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["metrics", "testing"] }
+solti-runtime.workspace = true
+solti-prometheus.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

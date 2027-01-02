@@ -1,0 +1,22 @@
+[package]
+name = "solti-container"
+description = "Host-defined container execution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solti-process.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+getrandom = "0.4"
+
+[dev-dependencies]
+tempfile.workspace = true

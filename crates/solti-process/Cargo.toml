@@ -1,0 +1,22 @@
+[package]
+name = "solti-process"
+description = "Managed Unix process groups and bounded sanitized output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "signal"] }
+rustix = { workspace = true, features = ["process"] }
+zeroize.workspace = true
+memchr = "2"
+
+[dev-dependencies]
+tempfile.workspace = true
